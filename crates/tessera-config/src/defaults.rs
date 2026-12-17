@@ -2,7 +2,7 @@
 ///
 /// Notice that `alt+q` (`close_window`) is commented out (disabled by default)
 /// and that no shell command execution exists anywhere in the schema.
-pub const DEFAULT_CONFIG_YAML: &str = r##"# Tessera Configuration (https://github.com/YOUR_USERNAME/tessera)
+pub const DEFAULT_CONFIG_YAML: &str = r##"# Tessera Configuration (https://github.com/fjhwajda/tessera)
 # Strictly declarative: unknown fields are rejected and no external commands can be executed.
 version: 1
 

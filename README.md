@@ -2,6 +2,7 @@
 
 **A security-first, ultra-lightweight Master-Stack tiling window manager for Windows — built in Rust.**
 
+[![CI](https://github.com/fjhwajda/tessera/actions/workflows/ci.yml/badge.svg)](https://github.com/fjhwajda/tessera/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D6.svg)](#installation)
 [![Built with Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
@@ -51,7 +52,7 @@ Most tiling window managers on Windows trade away security, stability, or effici
 
 Tessera runs **100% locally without any server or installer**:
 
-1. Download the latest `tessera.exe` from the [GitHub Releases](../../releases) page (or verify it against `SHA256SUMS.txt`).
+1. Download the latest `tessera.exe` from the [GitHub Releases](https://github.com/fjhwajda/tessera/releases) page (or verify it against `SHA256SUMS.txt`).
 2. Place `tessera.exe` in a folder of your choice (e.g., `%LOCALAPPDATA%\Programs\Tessera\`).
 3. Run `tessera.exe`. On first launch, Tessera creates a clean default configuration at:
    ```text
@@ -210,7 +211,7 @@ See [SECURITY.md](SECURITY.md) for our complete security architecture and vulner
 
 If Tessera makes your daily Windows workflow faster, cleaner, and fun, consider supporting its development:
 
-- **Buy Me a Coffee:** [INSERT_LINK_HERE]
+- **Buy Me a Coffee:** [buymeacoffee.com/fjhw](https://buymeacoffee.com/fjhw)
 
 ---
 
