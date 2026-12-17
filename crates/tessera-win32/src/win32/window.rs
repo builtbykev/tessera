@@ -1,0 +1,510 @@
+use std::ffi::c_void;
+use std::path::Path;
+
+use tessera_core::{HideMethod, MonitorId, Rect, WindowId, WindowInfo, WindowPlacement};
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BeginDeferWindowPos, BringWindowToTop, DeferWindowPos, EndDeferWindowPos, EnumWindows,
+    GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, GWL_EXSTYLE,
+    GWL_STYLE, GW_OWNER, HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WM_CLOSE, WS_CAPTION,
+    WS_CHILD, WS_EX_APPWINDOW, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WS_THICKFRAME,
+};
+
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an owned Win32 kernel handle.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Known Windows Shell / system classes that must never be tiled or hidden.
+const IGNORED_CLASSES: &[&str] = &[
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Progman",
+    "WorkerW",
+    "TaskListThumbnailWnd",
+    "NotifyIconOverflowWindow",
+    "MultitaskingViewFrame",
+    "Windows.UI.Core.CoreWindow",
+    "ForegroundStaging",
+    "ApplicationManager_DesktopShellWindow",
+    "Shell_InputSwitchTopLevelWindow",
+    "EdgeUiInputTopWndClass",
+    "TesseraMessageWindow",
+];
+
+pub(crate) fn hwnd_from_id(id: WindowId) -> HWND {
+    HWND(id.0 as *mut c_void)
+}
+
+pub(crate) fn id_from_hwnd(hwnd: HWND) -> WindowId {
+    WindowId(hwnd.0 as isize)
+}
+
+pub(crate) fn monitor_of_window(hwnd: HWND) -> MonitorId {
+    // SAFETY: `MonitorFromWindow` is safe on any HWND and returns a valid nearest HMONITOR.
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    MonitorId(hmon.0 as isize)
+}
+
+/// Checks once whether Tessera itself is running elevated (standard deployment is non-elevated).
+pub(crate) fn is_self_elevated() -> bool {
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle that does not need closing.
+    let proc_handle = unsafe { GetCurrentProcess() };
+    is_handle_elevated(proc_handle).unwrap_or(false)
+}
+
+/// Enumerates all currently visible, manageable top-level windows.
+pub(crate) fn enumerate_manageable_windows(self_elevated: bool) -> Vec<WindowInfo> {
+    struct Ctx {
+        self_elevated: bool,
+        out: Vec<WindowInfo>,
+    }
+
+    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx_ptr = lparam.0 as *mut Ctx;
+        if ctx_ptr.is_null() {
+            return BOOL(0);
+        }
+        // SAFETY: `ctx_ptr` points to the stack-local `Ctx` during synchronous `EnumWindows`.
+        let ctx = unsafe { &mut *ctx_ptr };
+        if let Some(info) = inspect_window(hwnd, ctx.self_elevated) {
+            ctx.out.push(info);
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        self_elevated,
+        out: Vec::new(),
+    };
+    let ptr = std::ptr::from_mut(&mut ctx).cast::<c_void>();
+
+    // SAFETY: `EnumWindows` executes `callback` synchronously on the current thread.
+    let _ = unsafe { EnumWindows(Some(callback), LPARAM(ptr as isize)) };
+    ctx.out
+}
+
+/// Inspects a Win32 window and returns `Some(WindowInfo)` only if it is safe and appropriate
+/// for Tessera to manage. Returns `None` for cloaked, system, elevated (UIPI), or fullscreen windows.
+pub(crate) fn inspect_window(hwnd: HWND, self_elevated: bool) -> Option<WindowInfo> {
+    // SAFETY: Read-only Win32 window inspection queries on `hwnd`.
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()
+        {
+            return None;
+        }
+
+        // Skip cloaked UWP/VirtualDesktop windows (invisible to the user on Windows 10/11).
+        let mut cloaked: u32 = 0;
+        let dwm_ok = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            std::ptr::from_mut(&mut cloaked).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        if dwm_ok.is_ok() && cloaked != 0 {
+            return None;
+        }
+
+        // Skip owned windows (sub-dialogs, popups, tooltips owned by a parent app window).
+        if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+            if !owner.0.is_null() {
+                return None;
+            }
+        }
+
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+
+        if (style & WS_CHILD.0) != 0 {
+            return None;
+        }
+
+        let is_tool = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+        let is_app = (ex_style & WS_EX_APPWINDOW.0) != 0;
+        let is_noactivate = (ex_style & WS_EX_NOACTIVATE.0) != 0;
+
+        if (is_tool && !is_app) || is_noactivate {
+            return None;
+        }
+
+        let class = get_window_class(hwnd);
+        if class.is_empty()
+            || IGNORED_CLASSES
+                .iter()
+                .any(|&c| c.eq_ignore_ascii_case(&class))
+        {
+            return None;
+        }
+
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return None;
+        }
+        let width = rect.right.saturating_sub(rect.left);
+        let height = rect.bottom.saturating_sub(rect.top);
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+
+        // Skip exclusive / borderless fullscreen apps (e.g., games, fullscreen video).
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mon_info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mon_info).as_bool() {
+            let m = mon_info.rcMonitor;
+            let covers_monitor = rect.left <= m.left
+                && rect.top <= m.top
+                && rect.right >= m.right
+                && rect.bottom >= m.bottom;
+            let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+            if covers_monitor && !has_caption {
+                return None;
+            }
+        }
+
+        // Query owning process: enforce UIPI compliance by ignoring elevated windows when unprivileged.
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+
+        let proc_handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => HandleGuard(h),
+            Err(_) => {
+                // Access denied typically means a higher-privilege or protected system process.
+                return None;
+            }
+        };
+
+        if !self_elevated && is_handle_elevated(proc_handle.0).unwrap_or(true) {
+            return None;
+        }
+
+        let process = get_process_basename(proc_handle.0);
+        let title = get_window_title(hwnd);
+
+        let is_dialog = (ex_style & WS_EX_DLGMODALFRAME.0) != 0;
+        let is_popup_only = (style & WS_POPUP.0) != 0 && (style & WS_THICKFRAME.0) == 0;
+        let is_non_resizable = (style & WS_THICKFRAME.0) == 0;
+        let floating_hint = is_dialog || is_popup_only || is_non_resizable;
+
+        Some(WindowInfo {
+            id: id_from_hwnd(hwnd),
+            process,
+            class,
+            title,
+            monitor: MonitorId(hmon.0 as isize),
+            floating_hint,
+        })
+    }
+}
+
+/// Applies an entire workspace layout atomically in a single compositor frame using
+/// `BeginDeferWindowPos` / `DeferWindowPos` / `EndDeferWindowPos`, compensating for
+/// Windows 10/11 invisible DWM drop-shadow margins.
+pub(crate) fn apply_layout(placements: &[WindowPlacement]) {
+    if placements.is_empty() {
+        return;
+    }
+
+    let mut prepared: Vec<(HWND, Rect)> = Vec::with_capacity(placements.len());
+    for p in placements {
+        let hwnd = hwnd_from_id(p.id);
+        // SAFETY: Read-only window state checks on `hwnd`.
+        unsafe {
+            if !IsWindow(hwnd).as_bool() {
+                continue;
+            }
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            }
+        }
+        let adjusted = compensate_dwm_borders(hwnd, p.rect);
+        prepared.push((hwnd, adjusted));
+    }
+
+    if prepared.is_empty() {
+        return;
+    }
+
+    // SAFETY: Standard Win32 `BeginDeferWindowPos` -> `DeferWindowPos` -> `EndDeferWindowPos` batch.
+    unsafe {
+        if let Ok(mut hdwp) = BeginDeferWindowPos(prepared.len() as i32) {
+            let mut batch_ok = true;
+            for &(hwnd, r) in &prepared {
+                if let Ok(next) = DeferWindowPos(
+                    hdwp,
+                    hwnd,
+                    HWND::default(),
+                    r.x,
+                    r.y,
+                    r.width,
+                    r.height,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                ) {
+                    hdwp = next;
+                } else {
+                    batch_ok = false;
+                    break;
+                }
+            }
+            if batch_ok && EndDeferWindowPos(hdwp).is_ok() {
+                return;
+            }
+        }
+
+        // Safe fallback if a single window closed mid-batch: position remaining windows individually.
+        for &(hwnd, r) in &prepared {
+            if IsWindow(hwnd).as_bool() {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    r.x,
+                    r.y,
+                    r.width,
+                    r.height,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                );
+            }
+        }
+    }
+}
+
+/// Compensates for Windows 10/11 invisible drop-shadow borders so visible window edges
+/// align cleanly to the configured pixel gaps.
+fn compensate_dwm_borders(hwnd: HWND, target: Rect) -> Rect {
+    let mut win_rect = RECT::default();
+    let mut frame_rect = RECT::default();
+
+    // SAFETY: Both structs are valid out-pointers with exact sizes.
+    let ok = unsafe {
+        GetWindowRect(hwnd, &mut win_rect).is_ok()
+            && DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                std::ptr::from_mut(&mut frame_rect).cast::<c_void>(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok()
+    };
+
+    if !ok || frame_rect.right <= frame_rect.left || frame_rect.bottom <= frame_rect.top {
+        return target;
+    }
+
+    let left_margin = frame_rect.left.saturating_sub(win_rect.left).clamp(0, 32);
+    let top_margin = frame_rect.top.saturating_sub(win_rect.top).clamp(0, 32);
+    let right_margin = win_rect.right.saturating_sub(frame_rect.right).clamp(0, 32);
+    let bottom_margin = win_rect
+        .bottom
+        .saturating_sub(frame_rect.bottom)
+        .clamp(0, 32);
+
+    Rect::new(
+        target.x.saturating_sub(left_margin),
+        target.y.saturating_sub(top_margin),
+        target
+            .width
+            .saturating_add(left_margin)
+            .saturating_add(right_margin),
+        target
+            .height
+            .saturating_add(top_margin)
+            .saturating_add(bottom_margin),
+    )
+}
+
+pub(crate) fn show_window(id: WindowId) {
+    let hwnd = hwnd_from_id(id);
+    // SAFETY: `IsWindow` guards handle validity before calling `ShowWindowAsync`.
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let cmd = if IsIconic(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOWNOACTIVATE
+        };
+        let _ = ShowWindowAsync(hwnd, cmd);
+    }
+}
+
+pub(crate) fn hide_window(id: WindowId, method: HideMethod) {
+    let hwnd = hwnd_from_id(id);
+    // SAFETY: `IsWindow` guards handle validity before calling `ShowWindowAsync`.
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let cmd = match method {
+            HideMethod::Hide => SW_HIDE,
+            HideMethod::Minimize => SW_SHOWMINNOACTIVE,
+        };
+        let _ = ShowWindowAsync(hwnd, cmd);
+    }
+}
+
+pub(crate) fn focus_window(id: WindowId) {
+    let hwnd = hwnd_from_id(id);
+    // SAFETY: `IsWindow` guards handle validity before focusing.
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+pub(crate) fn raise_window(id: WindowId) {
+    let hwnd = hwnd_from_id(id);
+    // SAFETY: `IsWindow` guards handle validity before raising Z-order.
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub(crate) fn close_window(id: WindowId) {
+    let hwnd = hwnd_from_id(id);
+    // SAFETY: Posts a clean `WM_CLOSE` message so the app can prompt to save unsaved work.
+    unsafe {
+        if IsWindow(hwnd).as_bool() {
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Synchronous, allocation-free emergency restoration used by the panic hook,
+/// shutdown handler, and `tessera restore`.
+pub(crate) fn restore_windows_emergency(ids: &[WindowId]) -> usize {
+    let mut restored = 0usize;
+    for &id in ids {
+        let hwnd = hwnd_from_id(id);
+        // SAFETY: Checks `IsWindow` before invoking `ShowWindow` on each handle.
+        unsafe {
+            if IsWindow(hwnd).as_bool() {
+                let cmd = if IsIconic(hwnd).as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_SHOWNOACTIVATE
+                };
+                let _ = ShowWindow(hwnd, cmd);
+                restored += 1;
+            }
+        }
+    }
+    restored
+}
+
+fn is_handle_elevated(proc_handle: HANDLE) -> Option<bool> {
+    let mut token = HANDLE::default();
+    // SAFETY: `proc_handle` is a valid process handle and `token` is an out-pointer.
+    let ok = unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token) };
+    if ok.is_err() {
+        return None;
+    }
+    let _guard = HandleGuard(token);
+
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut ret_len: u32 = 0;
+    // SAFETY: `elevation` buffer matches `std::mem::size_of::<TOKEN_ELEVATION>()`.
+    let info_ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(std::ptr::from_mut(&mut elevation).cast::<c_void>()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+    };
+    info_ok.ok().map(|()| elevation.TokenIsElevated != 0)
+}
+
+fn get_process_basename(proc_handle: HANDLE) -> String {
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` is a writable UTF-16 buffer of length `len`.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    };
+    if ok.is_err() || len == 0 {
+        return String::new();
+    }
+    let full = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+    Path::new(&full)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or(full)
+}
+
+fn get_window_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    // SAFETY: `buf` is a valid writable UTF-16 buffer.
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())])
+}
+
+fn get_window_title(hwnd: HWND) -> String {
+    // SAFETY: Read-only query on `hwnd`.
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let cap = (len as usize).min(512) + 1;
+    let mut buf = vec![0u16; cap];
+    // SAFETY: `buf` is allocated with `cap` UTF-16 code units.
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if copied <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..(copied as usize).min(buf.len())])
+}

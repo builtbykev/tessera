@@ -1,0 +1,747 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::{c_void, OsStr};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use tessera_config::{KeybindingConfig, TesseraConfig};
+use tessera_core::{Command, PlatformCommand, TesseraEngine, WindowId};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM,
+    LRESULT, POINT, WPARAM,
+};
+use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
+};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, OBJID_WINDOW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ENDSESSION, WM_HOTKEY, WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW,
+};
+
+use crate::journal::RecoveryJournal;
+use crate::win32::{dpi, monitors, window};
+use crate::PlatformError;
+
+const WM_APP_WINEVENT: u32 = WM_APP + 1;
+const WM_APP_TRAY: u32 = WM_APP + 2;
+const WM_APP_CTRL_QUIT: u32 = WM_APP + 3;
+
+const TRAY_ICON_ID: u32 = 1;
+const MENU_RELOAD: usize = 1001;
+const MENU_PAUSE: usize = 1002;
+const MENU_RESTORE: usize = 1003;
+const MENU_QUIT: usize = 1004;
+
+/// Suppression window preventing async `ShowWindowAsync(SW_HIDE)` feedback/bounce races.
+const SELF_HIDE_SUPPRESSION: Duration = Duration::from_millis(250);
+
+/// Global emergency list of currently hidden `HWND`s accessible from the panic hook.
+static LIVE_HIDDEN_HWNDS: OnceLock<Mutex<Vec<WindowId>>> = OnceLock::new();
+/// Global control window handle so `WinEventHook` callbacks & Ctrl+C handler can post messages safely.
+static CONTROL_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Dynamic `TaskbarCreated` message ID (sent when `explorer.exe` restarts).
+static TASKBAR_CREATED_MSG: OnceLock<u32> = OnceLock::new();
+
+fn live_hidden_store() -> &'static Mutex<Vec<WindowId>> {
+    LIVE_HIDDEN_HWNDS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn update_live_hidden(ids: &[WindowId]) {
+    if let Ok(mut guard) = live_hidden_store().lock() {
+        guard.clear();
+        guard.extend_from_slice(ids);
+    }
+}
+
+/// Called from the global panic hook before aborting.
+pub(crate) fn emergency_restore_all(journal_path: &Path) {
+    let mut ids: Vec<WindowId> = Vec::new();
+    if let Ok(guard) = live_hidden_store().lock() {
+        ids.extend_from_slice(&guard);
+    }
+    let journal = RecoveryJournal::new(journal_path.to_path_buf());
+    if let Ok(disk_ids) = journal.load_hidden() {
+        ids.extend(disk_ids);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    if !ids.is_empty() {
+        let _ = window::restore_windows_emergency(&ids);
+    }
+    let _ = journal.clear();
+}
+
+struct SingleInstanceGuard(HANDLE);
+
+impl SingleInstanceGuard {
+    fn acquire() -> Result<Self, PlatformError> {
+        let name = to_wide_null(OsStr::new("Local\\TesseraSingleInstanceMutex"));
+        // SAFETY: `name` is null-terminated UTF-16; returned handle is owned by `SingleInstanceGuard`.
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }.map_err(|e| {
+            PlatformError::Win32 {
+                operation: "CreateMutexW",
+                detail: e.to_string(),
+            }
+        })?;
+
+        // SAFETY: `GetLastError` immediately inspects the result of `CreateMutexW` on this thread.
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            // SAFETY: Close the duplicate handle before returning `AlreadyRunning`.
+            let _ = unsafe { CloseHandle(handle) };
+            return Err(PlatformError::AlreadyRunning);
+        }
+
+        Ok(Self(handle))
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is a valid mutex handle owned exclusively by this guard.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+struct ControlWindowGuard(HWND);
+
+impl Drop for ControlWindowGuard {
+    fn drop(&mut self) {
+        CONTROL_HWND.store(0, Ordering::Release);
+        if !self.0 .0.is_null() {
+            // SAFETY: `self.0` is our owned message window created in `create_control_window`.
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+}
+
+struct WinEventHookGuard(HWINEVENTHOOK);
+
+impl Drop for WinEventHookGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an active hook handle created by `SetWinEventHook`.
+            let _ = unsafe { UnhookWinEvent(self.0) };
+        }
+    }
+}
+
+struct HotkeyRegistry {
+    hwnd: HWND,
+    bindings: HashMap<i32, Command>,
+}
+
+impl HotkeyRegistry {
+    fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            bindings: HashMap::new(),
+        }
+    }
+
+    fn apply(&mut self, keybindings: &[KeybindingConfig]) {
+        self.clear();
+        for (idx, kb) in keybindings.iter().enumerate() {
+            let id = (idx as i32) + 1;
+            let mods = HOT_KEY_MODIFIERS(kb.hotkey.modifiers.to_win32_bits()) | MOD_NOREPEAT;
+            // SAFETY: `self.hwnd` is our owned message window; `RegisterHotKey` does not
+            // intercept normal keystrokes (unlike `WH_KEYBOARD_LL`).
+            let ok = unsafe { RegisterHotKey(self.hwnd, id, mods, kb.hotkey.key.0) };
+            if ok.is_ok() {
+                self.bindings.insert(id, kb.command.clone());
+            } else {
+                eprintln!(
+                    "[tessera] warning: could not register hotkey `{}` (already in use by another app or Windows)",
+                    kb.raw_keys
+                );
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        for &id in self.bindings.keys() {
+            // SAFETY: Unregisters hotkey IDs previously registered on `self.hwnd`.
+            let _ = unsafe { UnregisterHotKey(self.hwnd, id) };
+        }
+        self.bindings.clear();
+    }
+
+    fn command_for(&self, id: i32) -> Option<Command> {
+        self.bindings.get(&id).cloned()
+    }
+}
+
+impl Drop for HotkeyRegistry {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+struct TrayIconGuard {
+    hwnd: HWND,
+    active: bool,
+}
+
+impl TrayIconGuard {
+    fn new(hwnd: HWND, enabled: bool) -> Self {
+        let mut guard = Self {
+            hwnd,
+            active: false,
+        };
+        if enabled {
+            guard.add();
+        }
+        guard
+    }
+
+    fn add(&mut self) {
+        if self.active {
+            return;
+        }
+        let nid = build_tray_data(self.hwnd);
+        // SAFETY: `nid` has valid `cbSize` and `hWnd`.
+        if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool() {
+            self.active = true;
+        }
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        if enabled {
+            self.add();
+        } else {
+            self.remove();
+        }
+    }
+
+    fn readd(&mut self) {
+        if self.active {
+            self.active = false;
+            self.add();
+        }
+    }
+
+    fn remove(&mut self) {
+        if !self.active {
+            return;
+        }
+        let nid = build_tray_data(self.hwnd);
+        // SAFETY: Deletes the tray icon registered for `self.hwnd`.
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+        self.active = false;
+    }
+}
+
+impl Drop for TrayIconGuard {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+fn build_tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        // SAFETY: Loads the standard system application icon (`IDI_APPLICATION`).
+        hIcon: unsafe { LoadIconW(HINSTANCE::default(), IDI_APPLICATION) }.unwrap_or_default(),
+        ..Default::default()
+    };
+
+    let tip = "Tessera Tiling Manager";
+    for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+        *dst = src;
+    }
+    nid
+}
+
+struct RuntimeState {
+    engine: TesseraEngine,
+    hotkeys: HotkeyRegistry,
+    tray: TrayIconGuard,
+    journal: RecoveryJournal,
+    config_path: PathBuf,
+    self_elevated: bool,
+    /// Windows recently hidden by Tessera so async `HIDE` / `MINIMIZE` / `FOREGROUND`
+    /// feedback events cannot cause spurious window removal or workspace bounce-back.
+    suppressed_hides: HashMap<WindowId, Instant>,
+}
+
+impl RuntimeState {
+    fn is_self_hide_suppressed(&mut self, id: WindowId) -> bool {
+        let now = Instant::now();
+        self.suppressed_hides.retain(|_, until| *until > now);
+        self.suppressed_hides.contains_key(&id)
+    }
+
+    fn dispatch_platform_commands(&mut self, cmds: Vec<PlatformCommand>) {
+        for cmd in cmds {
+            match cmd {
+                PlatformCommand::ApplyLayout(placements) => window::apply_layout(&placements),
+                PlatformCommand::ShowWindow(id) => {
+                    self.suppressed_hides.remove(&id);
+                    window::show_window(id);
+                }
+                PlatformCommand::HideWindow { id, method } => {
+                    self.suppressed_hides
+                        .insert(id, Instant::now() + SELF_HIDE_SUPPRESSION);
+                    window::hide_window(id, method);
+                }
+                PlatformCommand::FocusWindow(id) => window::focus_window(id),
+                PlatformCommand::RaiseWindow(id) => window::raise_window(id),
+                PlatformCommand::CloseWindow(id) => window::close_window(id),
+            }
+        }
+
+        let hidden = self.engine.hidden_windows();
+        update_live_hidden(&hidden);
+        if let Err(err) = self.journal.sync_hidden(&hidden) {
+            eprintln!("[tessera] warning: failed to update recovery journal: {err}");
+        }
+    }
+
+    fn handle_command(&mut self, cmd: Command) {
+        match cmd {
+            Command::ReloadConfig => self.reload_config(),
+            Command::Quit => {
+                self.restore_and_quit();
+            }
+            other => {
+                let out = self.engine.execute(other);
+                self.dispatch_platform_commands(out);
+            }
+        }
+    }
+
+    fn reload_config(&mut self) {
+        match TesseraConfig::load_from_path(&self.config_path) {
+            Ok(new_cfg) => {
+                self.hotkeys.apply(&new_cfg.keybindings);
+                self.tray.set_enabled(new_cfg.show_tray_icon);
+                let cmds = self
+                    .engine
+                    .reload_config(new_cfg.engine, &new_cfg.workspaces);
+                self.dispatch_platform_commands(cmds);
+                eprintln!("[tessera] config reloaded cleanly.");
+            }
+            Err(err) => {
+                eprintln!(
+                    "[tessera] config reload rejected (keeping previous active config): {err}"
+                );
+            }
+        }
+    }
+
+    fn restore_all_windows(&mut self) {
+        let cmds = self.engine.restore_all_commands();
+        self.dispatch_platform_commands(cmds);
+    }
+
+    fn restore_and_quit(&mut self) {
+        self.restore_all_windows();
+        // SAFETY: Signals the Win32 `GetMessageW` loop to exit cleanly.
+        unsafe { PostQuitMessage(0) };
+    }
+
+    fn handle_win_event(&mut self, event: u32, hwnd: HWND) {
+        let id = window::id_from_hwnd(hwnd);
+        match event {
+            EVENT_OBJECT_SHOW | EVENT_SYSTEM_MINIMIZEEND => {
+                if let Some(info) = window::inspect_window(hwnd, self.self_elevated) {
+                    let cmds = self.engine.add_window(&info);
+                    self.dispatch_platform_commands(cmds);
+                }
+            }
+            EVENT_OBJECT_DESTROY => {
+                self.suppressed_hides.remove(&id);
+                let cmds = self.engine.remove_window(id);
+                self.dispatch_platform_commands(cmds);
+            }
+            EVENT_OBJECT_HIDE | EVENT_SYSTEM_MINIMIZESTART => {
+                if self.is_self_hide_suppressed(id) {
+                    return;
+                }
+                if !self.engine.hidden_windows().contains(&id) {
+                    let cmds = self.engine.remove_window(id);
+                    self.dispatch_platform_commands(cmds);
+                }
+            }
+            EVENT_SYSTEM_FOREGROUND => {
+                // Ignore transient foreground bounce-back from a window currently being hidden.
+                if self.is_self_hide_suppressed(id) {
+                    return;
+                }
+                let cmds = self.engine.on_window_focused(id);
+                self.dispatch_platform_commands(cmds);
+            }
+            EVENT_SYSTEM_MOVESIZEEND => {
+                let target_mon = window::monitor_of_window(hwnd);
+                let cmds = self.engine.on_window_move_size_end(id, target_mon);
+                self.dispatch_platform_commands(cmds);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_display_change(&mut self) {
+        let new_monitors = monitors::enumerate_monitors();
+        let cmds = self.engine.update_monitors(new_monitors);
+        self.dispatch_platform_commands(cmds);
+    }
+}
+
+thread_local! {
+    static RUNTIME: RefCell<Option<RuntimeState>> = const { RefCell::new(None) };
+}
+
+fn with_runtime(f: impl FnOnce(&mut RuntimeState)) {
+    RUNTIME.with(|cell| {
+        if let Ok(mut borrowed) = cell.try_borrow_mut() {
+            if let Some(rt) = borrowed.as_mut() {
+                f(rt);
+            }
+        }
+    });
+}
+
+/// Starts the 100% event-driven Windows tiling manager loop.
+pub(crate) fn run(
+    config: TesseraConfig,
+    config_path: &Path,
+    journal_path: &Path,
+) -> Result<(), PlatformError> {
+    // Enforce single instance BEFORE touching state.json or any windows.
+    let _instance_guard = SingleInstanceGuard::acquire()?;
+
+    dpi::enable_per_monitor_v2_dpi();
+
+    // Recover any orphaned windows left behind by a previous hard kill (`TerminateProcess`).
+    let journal = RecoveryJournal::new(journal_path.to_path_buf());
+    if let Ok(orphans) = journal.load_hidden() {
+        if !orphans.is_empty() {
+            let count = window::restore_windows_emergency(&orphans);
+            eprintln!("[tessera] recovered {count} orphaned window(s) from previous session.");
+            let _ = journal.clear();
+        }
+    }
+
+    let hwnd = create_control_window()?;
+    let _window_guard = ControlWindowGuard(hwnd);
+    CONTROL_HWND.store(hwnd.0 as isize, Ordering::Release);
+
+    // SAFETY: Registers `TaskbarCreated` so tray icon survives `explorer.exe` restarts.
+    let tb_name = to_wide_null(OsStr::new("TaskbarCreated"));
+    let tb_msg = unsafe { RegisterWindowMessageW(PCWSTR(tb_name.as_ptr())) };
+    let _ = TASKBAR_CREATED_MSG.set(tb_msg);
+
+    // SAFETY: Installs Ctrl+C / console close handler for graceful window restoration.
+    let _ = unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), true) };
+
+    let self_elevated = window::is_self_elevated();
+    let initial_monitors = monitors::enumerate_monitors();
+    let mut engine = TesseraEngine::new(initial_monitors, &config.workspaces, config.engine);
+
+    let mut hotkeys = HotkeyRegistry::new(hwnd);
+    hotkeys.apply(&config.keybindings);
+
+    let tray = TrayIconGuard::new(hwnd, config.show_tray_icon);
+
+    // Register out-of-context WinEvent hooks (zero DLL injection, zero polling).
+    let _hook_object = install_win_event_hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE)?;
+    let _hook_system = install_win_event_hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND)?;
+
+    let existing_windows = window::enumerate_manageable_windows(self_elevated);
+    let mut initial_cmds = Vec::new();
+    for info in &existing_windows {
+        initial_cmds.extend(engine.add_window(info));
+    }
+
+    let mut state = RuntimeState {
+        engine,
+        hotkeys,
+        tray,
+        journal,
+        config_path: config_path.to_path_buf(),
+        self_elevated,
+        suppressed_hides: HashMap::new(),
+    };
+    state.dispatch_platform_commands(initial_cmds);
+
+    RUNTIME.with(|cell| {
+        *cell.borrow_mut() = Some(state);
+    });
+
+    // Blocking Win32 message loop -> 0.0% idle CPU.
+    let mut msg = MSG::default();
+    // SAFETY: Standard Win32 message pump for the current thread.
+    unsafe {
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    // Ensure every hidden window is restored and RAII guards drop cleanly.
+    RUNTIME.with(|cell| {
+        if let Some(mut rt) = cell.borrow_mut().take() {
+            rt.restore_all_windows();
+        }
+    });
+
+    Ok(())
+}
+
+fn install_win_event_hook(
+    min_event: u32,
+    max_event: u32,
+) -> Result<WinEventHookGuard, PlatformError> {
+    // SAFETY: Out-of-context hook (`WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS`)
+    // never injects any DLL into foreign processes.
+    let hook = unsafe {
+        SetWinEventHook(
+            min_event,
+            max_event,
+            HINSTANCE::default(),
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if hook.is_invalid() {
+        return Err(PlatformError::Win32 {
+            operation: "SetWinEventHook",
+            detail: format!("failed for range {min_event:#x}..={max_event:#x}"),
+        });
+    }
+    Ok(WinEventHookGuard(hook))
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.0.is_null() {
+        return;
+    }
+    // Filter strictly to the 7 events Tessera handles so unrelated system events
+    // (menus, scrolling, capture) never wake up our message loop.
+    if !matches!(
+        event,
+        EVENT_OBJECT_DESTROY
+            | EVENT_OBJECT_SHOW
+            | EVENT_OBJECT_HIDE
+            | EVENT_SYSTEM_FOREGROUND
+            | EVENT_SYSTEM_MOVESIZEEND
+            | EVENT_SYSTEM_MINIMIZESTART
+            | EVENT_SYSTEM_MINIMIZEEND
+    ) {
+        return;
+    }
+    let ctrl = CONTROL_HWND.load(Ordering::Acquire);
+    if ctrl == 0 {
+        return;
+    }
+    // SAFETY: Posts event asynchronously to our message window to keep hook callback instantaneous.
+    let _ = unsafe {
+        PostMessageW(
+            HWND(ctrl as *mut c_void),
+            WM_APP_WINEVENT,
+            WPARAM(event as usize),
+            LPARAM(hwnd.0 as isize),
+        )
+    };
+}
+
+unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
+    let ctrl = CONTROL_HWND.load(Ordering::Acquire);
+    if ctrl != 0 {
+        // SAFETY: Posts clean quit notification to the UI thread so all windows are restored.
+        let _ = unsafe {
+            PostMessageW(
+                HWND(ctrl as *mut c_void),
+                WM_APP_CTRL_QUIT,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+    }
+    BOOL(1)
+}
+
+fn create_control_window() -> Result<HWND, PlatformError> {
+    let class_name = to_wide_null(OsStr::new("TesseraMessageWindow"));
+    // SAFETY: `GetModuleHandleW(None)` returns the current executable's HMODULE.
+    let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }
+        .map(Into::into)
+        .unwrap_or_default();
+
+    let wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: hinstance,
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+
+    // SAFETY: `wc` is properly initialized with null-terminated class name.
+    unsafe {
+        let _ = RegisterClassW(&wc);
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(class_name.as_ptr()),
+            WINDOW_STYLE::default(),
+            0,
+            0,
+            0,
+            0,
+            HWND::default(),
+            None,
+            hinstance,
+            None,
+        )
+        .map_err(|e| PlatformError::Win32 {
+            operation: "CreateWindowExW",
+            detail: e.to_string(),
+        })
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if let Some(&tb_msg) = TASKBAR_CREATED_MSG.get() {
+        if tb_msg != 0 && msg == tb_msg {
+            with_runtime(|rt| rt.tray.readd());
+            return LRESULT(0);
+        }
+    }
+
+    match msg {
+        WM_HOTKEY => {
+            let id = wparam.0 as i32;
+            with_runtime(|rt| {
+                if let Some(cmd) = rt.hotkeys.command_for(id) {
+                    rt.handle_command(cmd);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_WINEVENT => {
+            let event = wparam.0 as u32;
+            let target = HWND(lparam.0 as *mut c_void);
+            with_runtime(|rt| rt.handle_win_event(event, target));
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            if (lparam.0 as u32) == WM_RBUTTONUP {
+                show_tray_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let menu_id = wparam.0 & 0xFFFF;
+            with_runtime(|rt| match menu_id {
+                MENU_RELOAD => rt.reload_config(),
+                MENU_PAUSE => rt.handle_command(Command::TogglePause),
+                MENU_RESTORE => rt.restore_all_windows(),
+                MENU_QUIT => rt.restore_and_quit(),
+                _ => {}
+            });
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            with_runtime(RuntimeState::handle_display_change);
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => {
+            with_runtime(RuntimeState::restore_all_windows);
+            LRESULT(1)
+        }
+        WM_ENDSESSION | WM_APP_CTRL_QUIT | WM_DESTROY => {
+            with_runtime(RuntimeState::restore_and_quit);
+            LRESULT(0)
+        }
+        // SAFETY: Delegates unhandled messages to standard Win32 `DefWindowProcW`.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn show_tray_menu(hwnd: HWND) {
+    // SAFETY: Creates, displays, and destroys a standard Win32 popup context menu.
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+
+        let is_paused = RUNTIME.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|b| b.as_ref().map(|rt| rt.engine.is_paused()))
+                .unwrap_or(false)
+        });
+
+        let reload_txt = to_wide_null(OsStr::new("Reload Config"));
+        let pause_txt = to_wide_null(OsStr::new(if is_paused {
+            "Resume Tiling"
+        } else {
+            "Pause Tiling"
+        }));
+        let restore_txt = to_wide_null(OsStr::new("Restore All Windows"));
+        let quit_txt = to_wide_null(OsStr::new("Quit Tessera"));
+
+        let _ = AppendMenuW(menu, MF_STRING, MENU_RELOAD, PCWSTR(reload_txt.as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_PAUSE, PCWSTR(pause_txt.as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_RESTORE, PCWSTR(restore_txt.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, PCWSTR(quit_txt.as_ptr()));
+
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            let _ = SetForegroundWindow(hwnd);
+            let _ = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                None,
+            );
+        }
+        let _ = DestroyMenu(menu);
+    }
+}
+
+fn to_wide_null(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}

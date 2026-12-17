@@ -1,0 +1,16 @@
+[package]
+name = "tessera-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Strict, passive YAML configuration loader and validator for Tessera."
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_yaml_ng = "0.10"
+tessera-core = { path = "../tessera-core" }
+thiserror = "2.0"
+
+[lints]
+workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "tessera-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Platform-agnostic, 100% safe Master-Stack tiling engine for Tessera."
+
+[lints]
+workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "tessera"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Tessera: Security-first, ultra-lightweight Master-Stack tiling window manager for Windows."
+
+[[bin]]
+name = "tessera"
+path = "src/main.rs"
+
+[dependencies]
+tessera-config = { path = "../tessera-config" }
+tessera-win32 = { path = "../tessera-win32" }
+
+[lints]
+workspace = true
