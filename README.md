@@ -210,7 +210,7 @@ See [SECURITY.md](SECURITY.md) for our complete security architecture and vulner
 
 If Tessera makes your daily Windows workflow faster, cleaner, and fun, consider supporting its development:
 
-- **Buy Me a Coffee:** [Link einfügen]
+- **Buy Me a Coffee:** [INSERT_LINK_HERE]
 
 ---
 
