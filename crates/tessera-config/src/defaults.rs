@@ -39,92 +39,92 @@ rules:
     action: float
 
 keybindings:
-  # Geometric focus (Vim-style HJKL)
-  - keys: "alt+h"
+  # --- Focus navigation (geometric Vim-style HJKL; cycles windows in Monocle mode) ---
+  - keys: "alt+h"                      # Focus the window to the left (or previous window in Monocle)
     command: focus_left
-  - keys: "alt+j"
+  - keys: "alt+j"                      # Focus the window below (or next window in Monocle)
     command: focus_down
-  - keys: "alt+k"
+  - keys: "alt+k"                      # Focus the window above (or previous window in Monocle)
     command: focus_up
-  - keys: "alt+l"
+  - keys: "alt+l"                      # Focus the window to the right (or next window in Monocle)
     command: focus_right
 
-  # Geometric swap / move window (works across all 4 rotations)
-  - keys: "alt+shift+h"
+  # --- Window swapping / moving (geometric across all 4 rotations) ---
+  - keys: "alt+shift+h"                # Move/swap focused window left (e.g. from stack into Master)
     command: move_left
-  - keys: "alt+shift+j"
+  - keys: "alt+shift+j"                # Move/swap focused window down (e.g. swap down in the stack)
     command: move_down
-  - keys: "alt+shift+k"
+  - keys: "alt+shift+k"                # Move/swap focused window up (e.g. swap up in the stack)
     command: move_up
-  - keys: "alt+shift+l"
+  - keys: "alt+shift+l"                # Move/swap focused window right (e.g. from Master into stack)
     command: move_right
 
-  # Krohnkite / dwm layout controls
-  - keys: "alt+enter"
+  # --- Krohnkite / dwm layout controls ---
+  - keys: "alt+enter"                  # Promote focused stack window to Master (or swap Master with first stack window)
     command: swap_with_master
-  - keys: "alt+r"
+  - keys: "alt+r"                      # Rotate layout 90 degrees clockwise (Master Left -> Top -> Right -> Bottom)
     command: rotate_layout
-  - keys: "alt+m"
+  - keys: "alt+m"                      # Toggle Monocle mode (focused window fills workspace; Alt+H/J/K/L cycle windows)
     command: toggle_monocle
-  - keys: "alt+-"
+  - keys: "alt+-"                      # Shrink the Master area width/height by resize_step
     command: shrink_master
-  - keys: "alt+="
+  - keys: "alt+="                      # Grow the Master area width/height by resize_step
     command: grow_master
-  - keys: "alt+shift+f"
+  - keys: "alt+shift+f"                # Toggle Floating mode for the focused window (detach from / reattach to tiling)
     command: toggle_floating
 
-  # Switch workspaces (Alt + 1..4)
-  - keys: "alt+1"
+  # --- Switch workspaces (Alt + 1..4) ---
+  - keys: "alt+1"                      # Switch active monitor to Workspace 1
     command: focus_workspace
     arg: "1"
-  - keys: "alt+2"
+  - keys: "alt+2"                      # Switch active monitor to Workspace 2
     command: focus_workspace
     arg: "2"
-  - keys: "alt+3"
+  - keys: "alt+3"                      # Switch active monitor to Workspace 3
     command: focus_workspace
     arg: "3"
-  - keys: "alt+4"
+  - keys: "alt+4"                      # Switch active monitor to Workspace 4
     command: focus_workspace
     arg: "4"
 
-  # Move focused window to workspace AND follow (Alt + Shift + 1..4)
-  - keys: "alt+shift+1"
+  # --- Move focused window to workspace AND follow (Alt + Shift + 1..4) ---
+  - keys: "alt+shift+1"                # Move focused window to Workspace 1 and switch to Workspace 1
     command: move_to_workspace_and_follow
     arg: "1"
-  - keys: "alt+shift+2"
+  - keys: "alt+shift+2"                # Move focused window to Workspace 2 and switch to Workspace 2
     command: move_to_workspace_and_follow
     arg: "2"
-  - keys: "alt+shift+3"
+  - keys: "alt+shift+3"                # Move focused window to Workspace 3 and switch to Workspace 3
     command: move_to_workspace_and_follow
     arg: "3"
-  - keys: "alt+shift+4"
+  - keys: "alt+shift+4"                # Move focused window to Workspace 4 and switch to Workspace 4
     command: move_to_workspace_and_follow
     arg: "4"
 
-  # Move focused window to workspace WITHOUT following (Ctrl + Alt + 1..4)
-  - keys: "ctrl+alt+1"
+  # --- Move focused window to workspace WITHOUT following (Ctrl + Alt + 1..4) ---
+  - keys: "ctrl+alt+1"                 # Send focused window to Workspace 1 while staying on current workspace
     command: move_to_workspace
     arg: "1"
-  - keys: "ctrl+alt+2"
+  - keys: "ctrl+alt+2"                 # Send focused window to Workspace 2 while staying on current workspace
     command: move_to_workspace
     arg: "2"
-  - keys: "ctrl+alt+3"
+  - keys: "ctrl+alt+3"                 # Send focused window to Workspace 3 while staying on current workspace
     command: move_to_workspace
     arg: "3"
-  - keys: "ctrl+alt+4"
+  - keys: "ctrl+alt+4"                 # Send focused window to Workspace 4 while staying on current workspace
     command: move_to_workspace
     arg: "4"
 
-  # Manager lifecycle
-  - keys: "alt+shift+r"
+  # --- Manager lifecycle ---
+  - keys: "alt+shift+r"                # Hot-reload config.yaml without restarting (keeps old config on error)
     command: reload_config
-  - keys: "alt+shift+p"
+  - keys: "alt+shift+p"                # Pause or resume tiling temporarily
     command: toggle_pause
-  - keys: "alt+shift+e"
+  - keys: "alt+shift+e"                # Restore all hidden windows cleanly and quit Tessera
     command: quit
 
-  # Optional: Close focused window safely via WM_CLOSE (disabled by default).
-  # Uncomment both lines below to enable Alt+Q:
-  # - keys: "alt+q"
+  # --- Optional: Close focused window (disabled by default) ---
+  # Uncomment both lines below to enable Alt+Q (sends a safe WM_CLOSE so apps can prompt to save):
+  # - keys: "alt+q"                    # Close the currently focused window cleanly via WM_CLOSE
   #   command: close_window
 "##;

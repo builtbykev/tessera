@@ -66,24 +66,50 @@ Tessera runs **100% locally without any server or installer**:
 
 ## Default Keybindings
 
-All keybindings are fully customizable in `%USERPROFILE%\.tessera\config.yaml`.
+All keybindings are fully customizable in `%USERPROFILE%\.tessera\config.yaml` (and every entry in the generated `config.yaml` is documented inline).
 
-| Shortcut | Action |
-| :--- | :--- |
-| `Alt + H / J / K / L` | Focus Left / Down / Up / Right |
-| `Alt + Shift + H / J / K / L` | Swap/Move window Left / Down / Up / Right |
-| `Alt + Enter` | Promote / Swap active window with Master |
-| `Alt + R` | Rotate layout 90° (`Left → Top → Right → Bottom`) |
-| `Alt + M` | Toggle Monocle mode |
-| `Alt + -` / `Alt + =` | Decrease / Increase Master ratio |
-| `Alt + Shift + F` | Toggle Floating for focused window |
-| `Alt + 1..4` | Switch to Workspace `1`–`4` |
-| `Alt + Shift + 1..4` | Move focused window to Workspace `1`–`4` **and follow** |
-| `Ctrl + Alt + 1..4` | Move focused window to Workspace `1`–`4` **without following** |
-| `Alt + Shift + R` | Hot-reload `config.yaml` |
-| `Alt + Shift + P` | Pause / Resume tiling |
-| `Alt + Shift + E` | Restore all windows and quit Tessera |
-| `Alt + Q` *(disabled by default)* | Close focused window (`WM_CLOSE`) — uncomment in `config.yaml` to enable |
+### Focus & Window Movement
+
+| Shortcut | YAML Command | What it does |
+| :--- | :--- | :--- |
+| `Alt + H` | `focus_left` | Focus the window to the left (or previous window in Monocle mode) |
+| `Alt + J` | `focus_down` | Focus the window below (or next window in Monocle mode) |
+| `Alt + K` | `focus_up` | Focus the window above (or previous window in Monocle mode) |
+| `Alt + L` | `focus_right` | Focus the window to the right (or next window in Monocle mode) |
+| `Alt + Shift + H` | `move_left` | Move/swap the focused window left (e.g., promote from stack into Master) |
+| `Alt + Shift + J` | `move_down` | Move/swap the focused window down (e.g., swap downward inside the stack) |
+| `Alt + Shift + K` | `move_up` | Move/swap the focused window up (e.g., swap upward inside the stack) |
+| `Alt + Shift + L` | `move_right` | Move/swap the focused window right (e.g., move from Master into the stack) |
+
+### Layout Controls (Krohnkite / dwm Style)
+
+| Shortcut | YAML Command | What it does |
+| :--- | :--- | :--- |
+| `Alt + Enter` | `swap_with_master` | Promote focused stack window to Master (or swap Master with the first stack window) |
+| `Alt + R` | `rotate_layout` | Rotate the entire Master-Stack layout 90° clockwise (`Master Left → Top → Right → Bottom`) |
+| `Alt + M` | `toggle_monocle` | Toggle Monocle mode (focused window fills the workspace; `Alt+H/J/K/L` cycle through windows) |
+| `Alt + -` | `shrink_master` | Shrink the Master area by `resize_step` (default `5%`) |
+| `Alt + =` | `grow_master` | Grow the Master area by `resize_step` (default `5%`) |
+| `Alt + Shift + F` | `toggle_floating` | Toggle Floating mode for the focused window (detach from or reattach to tiling) |
+
+### Workspaces
+
+| Shortcut | YAML Command | What it does |
+| :--- | :--- | :--- |
+| `Alt + 1` .. `Alt + 4` | `focus_workspace` (`arg: "1"`..`"4"`) | Switch the active monitor to Workspace `1`–`4` (cleanly hides inactive workspace windows) |
+| `Alt + Shift + 1` .. `Alt + Shift + 4` | `move_to_workspace_and_follow` (`arg: "1"`..`"4"`) | Move the focused window to Workspace `1`–`4` **and follow** it there |
+| `Ctrl + Alt + 1` .. `Ctrl + Alt + 4` | `move_to_workspace` (`arg: "1"`..`"4"`) | Send the focused window to Workspace `1`–`4` **without following** (stay on current workspace) |
+
+### Manager Lifecycle & Optional Commands
+
+| Shortcut | YAML Command | What it does |
+| :--- | :--- | :--- |
+| `Alt + Shift + R` | `reload_config` | Hot-reload `config.yaml` immediately (automatically keeps the active config if YAML has errors) |
+| `Alt + Shift + P` | `toggle_pause` | Pause or resume tiling temporarily |
+| `Alt + Shift + E` | `quit` | Cleanly restore all hidden windows and exit Tessera |
+| `Alt + Q` *(disabled by default)* | `close_window` | Close the focused window safely via `WM_CLOSE` — uncomment in `config.yaml` to enable |
+
+> **Additional bindable YAML commands:** `increase_master_count`, `decrease_master_count`, `focus_monitor_left`, `focus_monitor_right`, `focus_monitor_up`, `focus_monitor_down`, `move_to_monitor_left`, `move_to_monitor_right`, `move_to_monitor_up`, `move_to_monitor_down`.
 
 ---
 
@@ -133,14 +159,27 @@ rules:
     action: float
 
 keybindings:
-  - keys: "alt+r"
+  - keys: "alt+h"                      # Focus the window to the left (or previous in Monocle)
+    command: focus_left
+  - keys: "alt+shift+h"                # Move/swap focused window left (e.g. from stack into Master)
+    command: move_left
+  - keys: "alt+r"                      # Rotate layout 90° clockwise (Master Left -> Top -> Right -> Bottom)
     command: rotate_layout
-  - keys: "alt+m"
+  - keys: "alt+m"                      # Toggle Monocle mode (active window fills workspace)
     command: toggle_monocle
-  - keys: "alt+shift+f"
+  - keys: "alt+shift+f"                # Toggle Floating mode for the focused window
     command: toggle_floating
-  # Uncomment to enable closing the focused window with Alt+Q:
-  # - keys: "alt+q"
+  - keys: "alt+1"                      # Switch active monitor to Workspace 1
+    command: focus_workspace
+    arg: "1"
+  - keys: "alt+shift+1"                # Move focused window to Workspace 1 and follow
+    command: move_to_workspace_and_follow
+    arg: "1"
+  - keys: "ctrl+alt+1"                 # Send focused window to Workspace 1 without following
+    command: move_to_workspace
+    arg: "1"
+  # Uncomment to enable closing the focused window cleanly via WM_CLOSE:
+  # - keys: "alt+q"                    # Close the currently focused window (disabled by default)
   #   command: close_window
 ```
 
@@ -169,7 +208,7 @@ See [SECURITY.md](SECURITY.md) for our complete security architecture and vulner
 
 ## Support the Project
 
-If Tessera makes your daily Windows workflow faster, cleaner, and safer, consider supporting its development:
+If Tessera makes your daily Windows workflow faster, cleaner, and fun, consider supporting its development:
 
 - **Buy Me a Coffee:** [Link einfügen]
 
