@@ -18,12 +18,12 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, BringWindowToTop, DeferWindowPos, EndDeferWindowPos, EnumWindows,
     GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, GWL_EXSTYLE,
-    GWL_STYLE, GW_OWNER, HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WM_CLOSE, WS_CAPTION,
-    WS_CHILD, WS_EX_APPWINDOW, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
-    WS_THICKFRAME,
+    GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
+    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, WM_CLOSE, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_DLGMODALFRAME,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
 };
 
 struct HandleGuard(HANDLE);
@@ -228,36 +228,53 @@ pub(crate) fn inspect_window(hwnd: HWND, self_elevated: bool) -> Option<WindowIn
 /// Applies an entire workspace layout atomically in a single compositor frame using
 /// `BeginDeferWindowPos` / `DeferWindowPos` / `EndDeferWindowPos`, compensating for
 /// Windows 10/11 invisible DWM drop-shadow margins.
+///
+/// Responsive windows are positioned synchronously (no `SWP_ASYNCWINDOWPOS`) to eliminate
+/// multi-frame center-screen flashing; hung windows fall back to `SWP_ASYNCWINDOWPOS`
+/// (detected via `IsHungAppWindow`) so an unresponsive app can never freeze Tessera.
 pub(crate) fn apply_layout(placements: &[WindowPlacement]) {
     if placements.is_empty() {
         return;
     }
 
-    let mut prepared: Vec<(HWND, Rect)> = Vec::with_capacity(placements.len());
+    let mut prepared: Vec<(HWND, Rect, bool)> = Vec::with_capacity(placements.len());
     for p in placements {
         let hwnd = hwnd_from_id(p.id);
         // SAFETY: Read-only window state checks on `hwnd`.
-        unsafe {
+        let is_hung = unsafe {
             if !IsWindow(hwnd).as_bool() {
                 continue;
             }
+            let hung = IsHungAppWindow(hwnd).as_bool();
             if IsZoomed(hwnd).as_bool() {
-                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                if hung {
+                    let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
             }
-        }
+            hung
+        };
         let adjusted = compensate_dwm_borders(hwnd, p.rect);
-        prepared.push((hwnd, adjusted));
+        prepared.push((hwnd, adjusted, is_hung));
     }
 
     if prepared.is_empty() {
         return;
     }
 
+    let base_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+
     // SAFETY: Standard Win32 `BeginDeferWindowPos` -> `DeferWindowPos` -> `EndDeferWindowPos` batch.
     unsafe {
         if let Ok(mut hdwp) = BeginDeferWindowPos(prepared.len() as i32) {
             let mut batch_ok = true;
-            for &(hwnd, r) in &prepared {
+            for &(hwnd, r, is_hung) in &prepared {
+                let flags = if is_hung {
+                    base_flags | SWP_ASYNCWINDOWPOS
+                } else {
+                    base_flags
+                };
                 if let Ok(next) = DeferWindowPos(
                     hdwp,
                     hwnd,
@@ -266,7 +283,7 @@ pub(crate) fn apply_layout(placements: &[WindowPlacement]) {
                     r.y,
                     r.width,
                     r.height,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                    flags,
                 ) {
                     hdwp = next;
                 } else {
@@ -280,17 +297,14 @@ pub(crate) fn apply_layout(placements: &[WindowPlacement]) {
         }
 
         // Safe fallback if a single window closed mid-batch: position remaining windows individually.
-        for &(hwnd, r) in &prepared {
+        for &(hwnd, r, is_hung) in &prepared {
             if IsWindow(hwnd).as_bool() {
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND::default(),
-                    r.x,
-                    r.y,
-                    r.width,
-                    r.height,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                );
+                let flags = if is_hung {
+                    base_flags | SWP_ASYNCWINDOWPOS
+                } else {
+                    base_flags
+                };
+                let _ = SetWindowPos(hwnd, HWND::default(), r.x, r.y, r.width, r.height, flags);
             }
         }
     }

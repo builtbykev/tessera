@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod cli;
 
@@ -10,8 +11,9 @@ use std::process::ExitCode;
 use cli::{parse_args, AutostartSubcommand, CliAction};
 use tessera_config::{TesseraConfig, DEFAULT_CONFIG_YAML};
 use tessera_win32::{
-    autostart_status, disable_autostart, enable_autostart, install_emergency_panic_hook,
-    restore_from_journal, run_event_loop, AutostartStatus,
+    attach_parent_console_if_present, autostart_status, disable_autostart,
+    install_and_enable_autostart, install_emergency_panic_hook, restore_from_journal,
+    run_event_loop, AutostartStatus,
 };
 
 fn main() -> ExitCode {
@@ -19,10 +21,19 @@ fn main() -> ExitCode {
     let action = match parse_args(&args) {
         Ok(a) => a,
         Err(msg) => {
+            attach_parent_console_if_present();
             eprintln!("error: {msg}");
             return ExitCode::FAILURE;
         }
     };
+
+    // Only attach to a parent terminal for CLI commands (or errors), so running Tessera
+    // via double-click or Windows Autostart never opens a black console window.
+    if !matches!(action, CliAction::Run { .. }) {
+        attach_parent_console_if_present();
+    }
+
+    let app_dir = default_app_dir();
 
     match action {
         CliAction::Help => {
@@ -38,7 +49,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliAction::CheckConfig { config_path } => {
-            let path = config_path.unwrap_or_else(default_config_path);
+            let path = config_path.unwrap_or_else(|| app_dir.join("config.yaml"));
             match TesseraConfig::load_from_path(&path) {
                 Ok(cfg) => {
                     println!(
@@ -56,9 +67,9 @@ fn main() -> ExitCode {
                 }
             }
         }
-        CliAction::Autostart(sub) => handle_autostart(sub),
+        CliAction::Autostart(sub) => handle_autostart(sub, &app_dir),
         CliAction::Restore => {
-            let journal_path = default_journal_path();
+            let journal_path = app_dir.join("state.json");
             match restore_from_journal(&journal_path) {
                 Ok(count) => {
                     println!("Restored {count} hidden window(s) from recovery journal.");
@@ -71,33 +82,37 @@ fn main() -> ExitCode {
             }
         }
         CliAction::Run { config_path } => {
-            let journal_path = default_journal_path();
+            let journal_path = app_dir.join("state.json");
             // Install the emergency panic hook before doing any window operations.
             install_emergency_panic_hook(journal_path.clone());
 
             let path = if let Some(p) = config_path {
                 p
             } else {
-                let p = default_config_path();
-                if let Err(err) = ensure_default_config_exists(&p) {
+                let target = app_dir.join("config.yaml");
+                let legacy = legacy_v010_config_path();
+                if let Err(err) = ensure_config_initialized(&target, legacy.as_deref()) {
+                    attach_parent_console_if_present();
                     eprintln!(
-                        "failed to create default config at `{}`: {err}",
-                        p.display()
+                        "failed to initialize config at `{}`: {err}",
+                        target.display()
                     );
                     return ExitCode::FAILURE;
                 }
-                p
+                target
             };
 
             let config = match TesseraConfig::load_from_path(&path) {
                 Ok(c) => c,
                 Err(err) => {
+                    attach_parent_console_if_present();
                     eprintln!("failed to load config `{}`: {err}", path.display());
                     return ExitCode::FAILURE;
                 }
             };
 
-            if let Err(err) = run_event_loop(config, &path, &journal_path) {
+            if let Err(err) = run_event_loop(config, &app_dir, &path, &journal_path) {
+                attach_parent_console_if_present();
                 eprintln!("tessera runtime error: {err}");
                 return ExitCode::FAILURE;
             }
@@ -106,18 +121,18 @@ fn main() -> ExitCode {
     }
 }
 
-fn handle_autostart(sub: AutostartSubcommand) -> ExitCode {
+fn handle_autostart(sub: AutostartSubcommand, app_dir: &Path) -> ExitCode {
     match sub {
         AutostartSubcommand::Enable => {
             let Ok(exe) = env::current_exe() else {
                 eprintln!("error: could not determine current executable path");
                 return ExitCode::FAILURE;
             };
-            match enable_autostart(&exe) {
-                Ok(()) => {
+            match install_and_enable_autostart(&exe, app_dir) {
+                Ok(installed_path) => {
                     println!(
                         "Autostart enabled (HKCU\\...\\Run -> \"{}\").",
-                        exe.display()
+                        installed_path.display()
                     );
                     ExitCode::SUCCESS
                 }
@@ -154,27 +169,81 @@ fn handle_autostart(sub: AutostartSubcommand) -> ExitCode {
     }
 }
 
-fn default_config_path() -> PathBuf {
-    let base = env::var_os("USERPROFILE")
-        .or_else(|| env::var_os("HOME"))
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
-    base.join(".tessera").join("config.yaml")
+/// Unified, clean application folder storing `config.yaml`, `state.json`, and (when autostart
+/// is enabled) `tessera.exe`:
+/// - Windows: `%LOCALAPPDATA%\Tessera`
+/// - Non-Windows: `$XDG_CONFIG_HOME/tessera` or `$HOME/.config/tessera`
+fn default_app_dir() -> PathBuf {
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("Tessera");
+    }
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg).join("tessera");
+    }
+    env::var_os("HOME")
+        .map_or_else(|| PathBuf::from("."), PathBuf::from)
+        .join(".config")
+        .join("tessera")
 }
 
-fn default_journal_path() -> PathBuf {
-    let base = env::var_os("LOCALAPPDATA")
-        .or_else(|| env::var_os("XDG_STATE_HOME"))
-        .or_else(|| env::var_os("HOME"))
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
-    base.join("tessera").join("state.json")
+/// Legacy v0.1.0 config location (`%USERPROFILE%\.tessera\config.yaml`) for seamless migration.
+fn legacy_v010_config_path() -> Option<PathBuf> {
+    env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".tessera").join("config.yaml"))
 }
 
-fn ensure_default_config_exists(path: &Path) -> std::io::Result<()> {
-    if path.exists() {
+fn ensure_config_initialized(target: &Path, legacy: Option<&Path>) -> std::io::Result<()> {
+    if target.exists() {
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, DEFAULT_CONFIG_YAML)
+    if let Some(old) = legacy {
+        if old.exists() {
+            fs::copy(old, target)?;
+            return Ok(());
+        }
+    }
+    fs::write(target, DEFAULT_CONFIG_YAML)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        env::temp_dir().join(format!("tessera_app_test_{label}_{nanos}"))
+    }
+
+    #[test]
+    fn initializes_default_config_in_unified_folder() {
+        let dir = temp_dir("init");
+        let target = dir.join("Tessera").join("config.yaml");
+        assert!(ensure_config_initialized(&target, None).is_ok());
+        assert!(target.exists());
+        assert!(TesseraConfig::load_from_path(&target).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_v010_config_into_unified_folder() {
+        let dir = temp_dir("migrate");
+        let legacy = dir.join("legacy").join("config.yaml");
+        let target = dir.join("Tessera").join("config.yaml");
+        let _ = fs::create_dir_all(legacy.parent().unwrap_or(&dir));
+        let custom = "version: 1\ngeneral:\n  inner_gap: 14\nworkspaces:\n  - name: '1'\n";
+        let _ = fs::write(&legacy, custom);
+
+        assert!(ensure_config_initialized(&target, Some(&legacy)).is_ok());
+        let cfg = TesseraConfig::load_from_path(&target);
+        assert!(cfg.is_ok());
+        if let Ok(cfg) = cfg {
+            assert_eq!(cfg.engine.inner_gap, 14);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

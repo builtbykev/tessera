@@ -1,13 +1,16 @@
 use std::ffi::OsStr;
+use std::fs;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HWND};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::{AutostartStatus, PlatformError};
 
@@ -25,6 +28,62 @@ impl Drop for HkeyGuard {
 
 fn to_wide_null(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Copies `exe_path` into `install_dir\tessera.exe` (if not already running from there)
+/// and registers that permanent path in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+pub(crate) fn install_and_enable_autostart(
+    exe_path: &Path,
+    install_dir: &Path,
+) -> Result<PathBuf, PlatformError> {
+    fs::create_dir_all(install_dir).map_err(|e| PlatformError::Win32 {
+        operation: "create_dir_all(install_dir)",
+        detail: e.to_string(),
+    })?;
+
+    let target_exe = install_dir.join("tessera.exe");
+    let src_canon = exe_path
+        .canonicalize()
+        .unwrap_or_else(|_| exe_path.to_path_buf());
+    let dst_canon = target_exe
+        .canonicalize()
+        .unwrap_or_else(|_| target_exe.clone());
+
+    let registered_path = if src_canon == dst_canon {
+        target_exe
+    } else {
+        match fs::copy(exe_path, &target_exe) {
+            Ok(_) => target_exe,
+            Err(_) if target_exe.exists() => target_exe,
+            Err(e) => {
+                return Err(PlatformError::Win32 {
+                    operation: "copy(tessera.exe -> LocalAppData)",
+                    detail: e.to_string(),
+                });
+            }
+        }
+    };
+
+    enable_autostart(&registered_path)?;
+    Ok(registered_path)
+}
+
+/// Opens `dir` in Windows Explorer so the user can edit `config.yaml` with one click.
+pub(crate) fn open_folder_in_explorer(hwnd: HWND, dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    let verb = to_wide_null(OsStr::new("open"));
+    let path_w = to_wide_null(dir.as_os_str());
+    // SAFETY: `verb` and `path_w` are valid null-terminated UTF-16 strings pointing to our own app dir.
+    unsafe {
+        let _ = ShellExecuteW(
+            hwnd,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 /// Registers Tessera in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` using a

@@ -30,25 +30,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
     CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, OBJID_WINDOW,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ENDSESSION, WM_HOTKEY, WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW,
+    EVENT_SYSTEM_MOVESIZEEND, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MSG, OBJID_WINDOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WNDCLASSW,
 };
 
 use crate::journal::RecoveryJournal;
-use crate::win32::{dpi, monitors, window};
-use crate::PlatformError;
+use crate::win32::{autostart, dpi, monitors, window};
+use crate::{AutostartStatus, PlatformError};
 
 const WM_APP_WINEVENT: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_APP_CTRL_QUIT: u32 = WM_APP + 3;
 
 const TRAY_ICON_ID: u32 = 1;
+const MENU_OPEN_FOLDER: usize = 1000;
 const MENU_RELOAD: usize = 1001;
 const MENU_PAUSE: usize = 1002;
-const MENU_RESTORE: usize = 1003;
-const MENU_QUIT: usize = 1004;
+const MENU_AUTOSTART: usize = 1003;
+const MENU_RESTORE: usize = 1004;
+const MENU_QUIT: usize = 1005;
 
 /// Suppression window preventing async `ShowWindowAsync(SW_HIDE)` feedback/bounce races.
 const SELF_HIDE_SUPPRESSION: Duration = Duration::from_millis(250);
@@ -280,6 +283,7 @@ struct RuntimeState {
     hotkeys: HotkeyRegistry,
     tray: TrayIconGuard,
     journal: RecoveryJournal,
+    app_dir: PathBuf,
     config_path: PathBuf,
     self_elevated: bool,
     /// Windows recently hidden by Tessera so async `HIDE` / `MINIMIZE` / `FOREGROUND`
@@ -350,6 +354,26 @@ impl RuntimeState {
                 );
             }
         }
+    }
+
+    fn toggle_autostart(&self) {
+        let currently_enabled = matches!(
+            autostart::autostart_status(),
+            Ok(AutostartStatus::Enabled(_))
+        );
+        if currently_enabled {
+            let _ = autostart::disable_autostart();
+        } else if let Ok(exe) = std::env::current_exe() {
+            let _ = autostart::install_and_enable_autostart(&exe, &self.app_dir);
+        }
+    }
+
+    fn open_config_folder(&self, hwnd: HWND) {
+        let dir = self
+            .config_path
+            .parent()
+            .map_or_else(|| self.app_dir.as_path(), |p| p);
+        autostart::open_folder_in_explorer(hwnd, dir);
     }
 
     fn restore_all_windows(&mut self) {
@@ -427,6 +451,7 @@ fn with_runtime(f: impl FnOnce(&mut RuntimeState)) {
 /// Starts the 100% event-driven Windows tiling manager loop.
 pub(crate) fn run(
     config: TesseraConfig,
+    app_dir: &Path,
     config_path: &Path,
     journal_path: &Path,
 ) -> Result<(), PlatformError> {
@@ -481,6 +506,7 @@ pub(crate) fn run(
         hotkeys,
         tray,
         journal,
+        app_dir: app_dir.to_path_buf(),
         config_path: config_path.to_path_buf(),
         self_elevated,
         suppressed_hides: HashMap::new(),
@@ -563,6 +589,23 @@ unsafe extern "system" fn win_event_proc(
     ) {
         return;
     }
+    // Handle new-window SHOW / MINIMIZEEND events immediately on our UI thread to minimize
+    // visible center-screen flashing before tiling; fall back to PostMessageW if re-entrant.
+    if matches!(event, EVENT_OBJECT_SHOW | EVENT_SYSTEM_MINIMIZEEND) {
+        let handled = RUNTIME.with(|cell| {
+            if let Ok(mut borrowed) = cell.try_borrow_mut() {
+                if let Some(rt) = borrowed.as_mut() {
+                    rt.handle_win_event(event, hwnd);
+                    return true;
+                }
+            }
+            false
+        });
+        if handled {
+            return;
+        }
+    }
+
     let ctrl = CONTROL_HWND.load(Ordering::Acquire);
     if ctrl == 0 {
         return;
@@ -671,8 +714,10 @@ unsafe extern "system" fn wnd_proc(
         WM_COMMAND => {
             let menu_id = wparam.0 & 0xFFFF;
             with_runtime(|rt| match menu_id {
+                MENU_OPEN_FOLDER => rt.open_config_folder(hwnd),
                 MENU_RELOAD => rt.reload_config(),
                 MENU_PAUSE => rt.handle_command(Command::TogglePause),
+                MENU_AUTOSTART => rt.toggle_autostart(),
                 MENU_RESTORE => rt.restore_all_windows(),
                 MENU_QUIT => rt.restore_and_quit(),
                 _ => {}
@@ -709,20 +754,38 @@ fn show_tray_menu(hwnd: HWND) {
                 .and_then(|b| b.as_ref().map(|rt| rt.engine.is_paused()))
                 .unwrap_or(false)
         });
+        let autostart_enabled = matches!(
+            autostart::autostart_status(),
+            Ok(AutostartStatus::Enabled(_))
+        );
 
+        let open_txt = to_wide_null(OsStr::new("Open Config Folder"));
         let reload_txt = to_wide_null(OsStr::new("Reload Config"));
         let pause_txt = to_wide_null(OsStr::new(if is_paused {
             "Resume Tiling"
         } else {
             "Pause Tiling"
         }));
+        let autostart_txt = to_wide_null(OsStr::new("Autostart with Windows"));
         let restore_txt = to_wide_null(OsStr::new("Restore All Windows"));
         let quit_txt = to_wide_null(OsStr::new("Quit Tessera"));
 
+        let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_FOLDER, PCWSTR(open_txt.as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, MENU_RELOAD, PCWSTR(reload_txt.as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, MENU_PAUSE, PCWSTR(pause_txt.as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_RESTORE, PCWSTR(restore_txt.as_ptr()));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING
+                | if autostart_enabled {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            MENU_AUTOSTART,
+            PCWSTR(autostart_txt.as_ptr()),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, MENU_RESTORE, PCWSTR(restore_txt.as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, PCWSTR(quit_txt.as_ptr()));
 
         let mut pt = POINT::default();

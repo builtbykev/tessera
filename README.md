@@ -53,21 +53,18 @@ Most tiling window managers on Windows trade away security, stability, or effici
 Tessera runs **100% locally without any server or installer**:
 
 1. Download the latest `tessera.exe` from the [GitHub Releases](https://github.com/fjhwajda/tessera/releases) page (or verify it against `SHA256SUMS.txt`).
-2. Place `tessera.exe` in a folder of your choice (e.g., `%LOCALAPPDATA%\Programs\Tessera\`).
-3. Run `tessera.exe`. On first launch, Tessera creates a clean default configuration at:
+2. Double-click `tessera.exe` — it runs silently in the background (no console window) and automatically creates its unified data directory with a clean default configuration at:
    ```text
-   %USERPROFILE%\.tessera\config.yaml
+   %LOCALAPPDATA%\Tessera\config.yaml
    ```
-4. *(Optional)* Enable Windows autostart for your user account:
-   ```powershell
-   .\tessera.exe autostart enable
-   ```
+3. *(Optional)* Enable Windows autostart — right-click the **Tessera tray icon** and click **Autostart with Windows** (or run `.\tessera.exe autostart enable`). Tessera automatically copies itself to `%LOCALAPPDATA%\Tessera\tessera.exe` and registers that permanent path in `HKCU\...\Run`, so you can safely delete the downloaded copy from `Downloads`.
+4. *(Tip for ultra-snappy tiling)* In Windows Settings → *Accessibility → Visual effects*, turning off **Animation effects** eliminates Windows' built-in fade/zoom open animation so new windows snap into their tiled slot instantaneously.
 
 ---
 
 ## Default Keybindings
 
-All keybindings are fully customizable in `%USERPROFILE%\.tessera\config.yaml` (and every entry in the generated `config.yaml` is documented inline).
+All keybindings are fully customizable in `%LOCALAPPDATA%\Tessera\config.yaml` (accessible via **Tray Icon → Open Config Folder**, and every entry in the generated `config.yaml` is documented inline).
 
 ### Focus & Window Movement
 
@@ -117,11 +114,11 @@ All keybindings are fully customizable in `%USERPROFILE%\.tessera\config.yaml` (
 ## CLI Commands
 
 ```text
-tessera                               Run Tessera (uses %USERPROFILE%\.tessera\config.yaml)
+tessera                               Run Tessera silently (uses %LOCALAPPDATA%\Tessera\config.yaml)
 tessera --config <path>               Run Tessera with a custom YAML config path
 tessera check-config [--config <p>]   Validate a config.yaml without starting Tessera
 tessera print-default-config          Print the default config.yaml to stdout
-tessera autostart enable              Register Tessera in HKCU\...\Run (no Admin required)
+tessera autostart enable              Install to %LOCALAPPDATA%\Tessera\tessera.exe & register HKCU\...\Run
 tessera autostart disable             Remove Tessera from Windows user autostart
 tessera autostart status              Check whether autostart is currently enabled
 tessera restore                       Emergency command: unhide all windows from state.json

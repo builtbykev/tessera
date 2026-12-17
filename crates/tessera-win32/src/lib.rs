@@ -3,7 +3,7 @@ pub mod journal;
 #[cfg(windows)]
 mod win32;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tessera_config::TesseraConfig;
 use thiserror::Error;
@@ -73,6 +73,35 @@ pub fn install_emergency_panic_hook(journal_path: std::path::PathBuf) {
     }));
 }
 
+/// Attaches stdout/stderr to the parent console (e.g. PowerShell/cmd) when Tessera is
+/// compiled with `windows_subsystem = "windows"`, while keeping double-click and Autostart
+/// launches 100% silent with zero terminal window.
+pub fn attach_parent_console_if_present() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        // SAFETY: Safe Win32 call; harmlessly returns an error if there is no parent console.
+        let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
+}
+
+/// Installs `exe_path` into `install_dir\tessera.exe` (if not already running from there)
+/// and registers Tessera in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (Option A only).
+pub fn install_and_enable_autostart(
+    exe_path: &Path,
+    install_dir: &Path,
+) -> Result<PathBuf, PlatformError> {
+    #[cfg(windows)]
+    {
+        win32::autostart::install_and_enable_autostart(exe_path, install_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exe_path, install_dir);
+        Err(PlatformError::UnsupportedPlatform)
+    }
+}
+
 /// Registers Tessera in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (Option A only).
 pub fn enable_autostart(exe_path: &Path) -> Result<(), PlatformError> {
     #[cfg(windows)]
@@ -113,16 +142,17 @@ pub fn autostart_status() -> Result<AutostartStatus, PlatformError> {
 /// Runs the blocking, 100% event-driven Windows tiling manager loop.
 pub fn run_event_loop(
     config: TesseraConfig,
+    app_dir: &Path,
     config_path: &Path,
     journal_path: &Path,
 ) -> Result<(), PlatformError> {
     #[cfg(windows)]
     {
-        win32::runtime::run(config, config_path, journal_path)
+        win32::runtime::run(config, app_dir, config_path, journal_path)
     }
     #[cfg(not(windows))]
     {
-        let _ = (config, config_path, journal_path);
+        let _ = (config, app_dir, config_path, journal_path);
         Err(PlatformError::UnsupportedPlatform)
     }
 }
