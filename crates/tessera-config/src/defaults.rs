@@ -26,6 +26,13 @@ workspaces:
   - name: "2"
   - name: "3"
   - name: "4"
+  # Optional extra workspaces (up to 32 supported).
+  # Uncomment any workspace below AND its matching keybindings to enable:
+  # - name: "5"
+  # - name: "6"
+  # - name: "7"
+  # - name: "8"
+  # - name: "9"
 
 rules:
   - match:
@@ -59,7 +66,7 @@ keybindings:
   - keys: "alt+shift+l"                # Move/swap focused window right (e.g. from Master into stack)
     command: move_right
 
-  # --- Krohnkite / dwm layout controls ---
+  # --- Master-Stack & Monocle layout controls ---
   - keys: "alt+enter"                  # Promote focused stack window to Master (or swap Master with first stack window)
     command: swap_with_master
   - keys: "alt+r"                      # Rotate layout 90 degrees clockwise (Master Left -> Top -> Right -> Bottom)
@@ -73,7 +80,7 @@ keybindings:
   - keys: "alt+shift+f"                # Toggle Floating mode for the focused window (detach from / reattach to tiling)
     command: toggle_floating
 
-  # --- Switch workspaces (Alt + 1..4) ---
+  # --- Switch workspaces (Alt + 1..4; uncomment 5..9 if enabled above) ---
   - keys: "alt+1"                      # Switch active monitor to Workspace 1
     command: focus_workspace
     arg: "1"
@@ -86,8 +93,23 @@ keybindings:
   - keys: "alt+4"                      # Switch active monitor to Workspace 4
     command: focus_workspace
     arg: "4"
+  # - keys: "alt+5"                    # Switch active monitor to Workspace 5
+  #   command: focus_workspace
+  #   arg: "5"
+  # - keys: "alt+6"                    # Switch active monitor to Workspace 6
+  #   command: focus_workspace
+  #   arg: "6"
+  # - keys: "alt+7"                    # Switch active monitor to Workspace 7
+  #   command: focus_workspace
+  #   arg: "7"
+  # - keys: "alt+8"                    # Switch active monitor to Workspace 8
+  #   command: focus_workspace
+  #   arg: "8"
+  # - keys: "alt+9"                    # Switch active monitor to Workspace 9
+  #   command: focus_workspace
+  #   arg: "9"
 
-  # --- Move focused window to workspace AND follow (Alt + Shift + 1..4) ---
+  # --- Move focused window to workspace AND follow (Alt + Shift + 1..4; uncomment 5..9 if enabled) ---
   - keys: "alt+shift+1"                # Move focused window to Workspace 1 and switch to Workspace 1
     command: move_to_workspace_and_follow
     arg: "1"
@@ -100,8 +122,23 @@ keybindings:
   - keys: "alt+shift+4"                # Move focused window to Workspace 4 and switch to Workspace 4
     command: move_to_workspace_and_follow
     arg: "4"
+  # - keys: "alt+shift+5"              # Move focused window to Workspace 5 and switch to Workspace 5
+  #   command: move_to_workspace_and_follow
+  #   arg: "5"
+  # - keys: "alt+shift+6"              # Move focused window to Workspace 6 and switch to Workspace 6
+  #   command: move_to_workspace_and_follow
+  #   arg: "6"
+  # - keys: "alt+shift+7"              # Move focused window to Workspace 7 and switch to Workspace 7
+  #   command: move_to_workspace_and_follow
+  #   arg: "7"
+  # - keys: "alt+shift+8"              # Move focused window to Workspace 8 and switch to Workspace 8
+  #   command: move_to_workspace_and_follow
+  #   arg: "8"
+  # - keys: "alt+shift+9"              # Move focused window to Workspace 9 and switch to Workspace 9
+  #   command: move_to_workspace_and_follow
+  #   arg: "9"
 
-  # --- Move focused window to workspace WITHOUT following (Ctrl + Alt + 1..4) ---
+  # --- Move focused window to workspace WITHOUT following (Ctrl + Alt + 1..4; uncomment 5..9 if enabled) ---
   - keys: "ctrl+alt+1"                 # Send focused window to Workspace 1 while staying on current workspace
     command: move_to_workspace
     arg: "1"
@@ -114,6 +151,21 @@ keybindings:
   - keys: "ctrl+alt+4"                 # Send focused window to Workspace 4 while staying on current workspace
     command: move_to_workspace
     arg: "4"
+  # - keys: "ctrl+alt+5"               # Send focused window to Workspace 5 while staying on current workspace
+  #   command: move_to_workspace
+  #   arg: "5"
+  # - keys: "ctrl+alt+6"               # Send focused window to Workspace 6 while staying on current workspace
+  #   command: move_to_workspace
+  #   arg: "6"
+  # - keys: "ctrl+alt+7"               # Send focused window to Workspace 7 while staying on current workspace
+  #   command: move_to_workspace
+  #   arg: "7"
+  # - keys: "ctrl+alt+8"               # Send focused window to Workspace 8 while staying on current workspace
+  #   command: move_to_workspace
+  #   arg: "8"
+  # - keys: "ctrl+alt+9"               # Send focused window to Workspace 9 while staying on current workspace
+  #   command: move_to_workspace
+  #   arg: "9"
 
   # --- Manager lifecycle ---
   - keys: "alt+shift+r"                # Hot-reload config.yaml without restarting (keeps old config on error)

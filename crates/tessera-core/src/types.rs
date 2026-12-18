@@ -62,7 +62,7 @@ pub enum Direction {
     Down,
 }
 
-/// 4-way Krohnkite-style rotation of the Master-Stack layout.
+/// 4-way clockwise rotation of the Master-Stack layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Orientation {
     /// Master on the left, stack vertically on the right (0 deg).

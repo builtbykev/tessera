@@ -747,4 +747,70 @@ rules:
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn uncommenting_optional_workspaces_5_to_9_in_default_config_is_valid() {
+        // Simulate a user uncommenting the pre-configured workspaces 5..9 and their keybindings.
+        let uncommented: String = DEFAULT_CONFIG_YAML
+            .lines()
+            .map(|line| {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("# - name:")
+                    || trimmed.starts_with("# - keys: \"alt+5")
+                    || trimmed.starts_with("# - keys: \"alt+6")
+                    || trimmed.starts_with("# - keys: \"alt+7")
+                    || trimmed.starts_with("# - keys: \"alt+8")
+                    || trimmed.starts_with("# - keys: \"alt+9")
+                    || trimmed.starts_with("# - keys: \"alt+shift+5")
+                    || trimmed.starts_with("# - keys: \"alt+shift+6")
+                    || trimmed.starts_with("# - keys: \"alt+shift+7")
+                    || trimmed.starts_with("# - keys: \"alt+shift+8")
+                    || trimmed.starts_with("# - keys: \"alt+shift+9")
+                    || trimmed.starts_with("# - keys: \"ctrl+alt+5")
+                    || trimmed.starts_with("# - keys: \"ctrl+alt+6")
+                    || trimmed.starts_with("# - keys: \"ctrl+alt+7")
+                    || trimmed.starts_with("# - keys: \"ctrl+alt+8")
+                    || trimmed.starts_with("# - keys: \"ctrl+alt+9")
+                    || trimmed.starts_with("#   command: focus_workspace")
+                    || trimmed.starts_with("#   command: move_to_workspace")
+                    || trimmed.starts_with("#   arg: \"")
+                {
+                    line.replacen("# ", "", 1)
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let cfg = TesseraConfig::parse_yaml(&uncommented);
+        assert!(cfg.is_ok(), "uncommented 5..9 failed: {:?}", cfg.err());
+        if let Ok(cfg) = cfg {
+            assert_eq!(
+                cfg.workspaces,
+                vec!["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+            );
+            assert!(cfg
+                .keybindings
+                .iter()
+                .any(|kb| kb.raw_keys == "alt+9"
+                    && kb.command == Command::FocusWorkspace("9".into())));
+            assert!(cfg.keybindings.iter().any(|kb| {
+                kb.raw_keys == "alt+shift+9"
+                    && kb.command
+                        == Command::MoveToWorkspace {
+                            workspace: "9".into(),
+                            follow: true,
+                        }
+            }));
+            assert!(cfg.keybindings.iter().any(|kb| {
+                kb.raw_keys == "ctrl+alt+9"
+                    && kb.command
+                        == Command::MoveToWorkspace {
+                            workspace: "9".into(),
+                            follow: false,
+                        }
+            }));
+        }
+    }
 }

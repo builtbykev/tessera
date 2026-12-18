@@ -7,7 +7,7 @@
 [![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D6.svg)](#installation)
 [![Built with Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
 
-> Inspired by the crisp ergonomics of **Krohnkite** and **dwm**, paired with clean **YAML configuration** like GlazeWM — without the bloat, without keylogger hooks, without open network ports, and without lost windows.
+> Crisp **Master-Stack & Monocle** tiling with clean declarative **YAML configuration** — built without bloat, without keylogger hooks, without open network ports, and without lost windows.
 
 ---
 
@@ -29,11 +29,11 @@ Most tiling window managers on Windows trade away security, stability, or effici
 
 ## Features
 
-- **Master-Stack Layout (Krohnkite / dwm style):** One primary master window plus a clean stack of secondary windows.
+- **Master-Stack Layout:** One primary master window plus a clean stack of secondary windows.
 - **90° Layout Rotation (`Alt+R`):** Cycle seamlessly through `MasterLeft` → `MasterTop` → `MasterRight` → `MasterBottom`.
 - **Monocle Mode (`Alt+M`):** Maximize the active window cleanly inside the work area and flip through workspace windows with focus keys.
 - **Geometric Navigation & Swapping (`Alt+H/J/K/L` & `Alt+Shift+H/J/K/L`):** Spatial neighbor resolution automatically moves focus or swaps windows intuitively across all 4 rotations (e.g., moving left from the stack promotes into Master, moving up/down reorders within the stack).
-- **Workspaces (`1`–`4` by default, configurable):**
+- **Workspaces (`1`–`4` enabled by default, `5`–`9` pre-configured & commented out, up to 32 supported):**
   - Switch workspace (`Alt+1..4`)
   - Move window **and follow** (`Alt+Shift+1..4`)
   - Move window **without following** (`Ctrl+Alt+1..4`)
@@ -79,7 +79,7 @@ All keybindings are fully customizable in `%LOCALAPPDATA%\Tessera\config.yaml` (
 | `Alt + Shift + K` | `move_up` | Move/swap the focused window up (e.g., swap upward inside the stack) |
 | `Alt + Shift + L` | `move_right` | Move/swap the focused window right (e.g., move from Master into the stack) |
 
-### Layout Controls (Krohnkite / dwm Style)
+### Layout Controls (Master-Stack & Monocle)
 
 | Shortcut | YAML Command | What it does |
 | :--- | :--- | :--- |
@@ -92,11 +92,13 @@ All keybindings are fully customizable in `%LOCALAPPDATA%\Tessera\config.yaml` (
 
 ### Workspaces
 
+Workspaces `1`–`4` are active by default so `Alt+5..9` stay free for other apps. Workspaces `5`–`9` are already pre-written (commented out) in `config.yaml` — just uncomment them and press `Alt+Shift+R` to enable (up to **32 workspaces** supported).
+
 | Shortcut | YAML Command | What it does |
 | :--- | :--- | :--- |
-| `Alt + 1` .. `Alt + 4` | `focus_workspace` (`arg: "1"`..`"4"`) | Switch the active monitor to Workspace `1`–`4` (cleanly hides inactive workspace windows) |
-| `Alt + Shift + 1` .. `Alt + Shift + 4` | `move_to_workspace_and_follow` (`arg: "1"`..`"4"`) | Move the focused window to Workspace `1`–`4` **and follow** it there |
-| `Ctrl + Alt + 1` .. `Ctrl + Alt + 4` | `move_to_workspace` (`arg: "1"`..`"4"`) | Send the focused window to Workspace `1`–`4` **without following** (stay on current workspace) |
+| `Alt + 1` .. `Alt + 4` *(5–9 optional)* | `focus_workspace` (`arg: "1"`..`"4"`) | Switch the active monitor to Workspace `1`–`4` (cleanly hides inactive workspace windows) |
+| `Alt + Shift + 1` .. `Alt + Shift + 4` *(5–9 optional)* | `move_to_workspace_and_follow` (`arg: "1"`..`"4"`) | Move the focused window to Workspace `1`–`4` **and follow** it there |
+| `Ctrl + Alt + 1` .. `Ctrl + Alt + 4` *(5–9 optional)* | `move_to_workspace` (`arg: "1"`..`"4"`) | Send the focused window to Workspace `1`–`4` **without following** (stay on current workspace) |
 
 ### Manager Lifecycle & Optional Commands
 
@@ -147,6 +149,8 @@ workspaces:
   - name: "2"
   - name: "3"
   - name: "4"
+  # Uncomment to add Workspaces 5-9 (up to 32 supported):
+  # - name: "5"
 
 rules:
   - match:
