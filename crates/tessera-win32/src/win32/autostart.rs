@@ -52,10 +52,29 @@ pub(crate) fn install_and_enable_autostart(
     let registered_path = if src_canon == dst_canon {
         target_exe
     } else {
-        fs::copy(exe_path, &target_exe).map_err(|e| PlatformError::Win32 {
-            operation: "copy(tessera.exe -> LocalAppData)",
-            detail: e.to_string(),
-        })?;
+        // Retry briefly in case an older instance just exited and Windows is still releasing
+        // the file lock on the previous executable image.
+        let mut last_err = None;
+        for attempt in 0..10 {
+            match fs::copy(exe_path, &target_exe) {
+                Ok(_) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 9 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(PlatformError::Win32 {
+                operation: "copy(tessera.exe -> LocalAppData)",
+                detail: e.to_string(),
+            });
+        }
         target_exe
     };
 

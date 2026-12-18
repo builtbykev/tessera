@@ -617,10 +617,11 @@ pub(crate) fn run(
     });
 
     // Blocking Win32 message loop -> 0.0% idle CPU.
+    // Note: `GetMessageW` returns > 0 on message, 0 on `WM_QUIT`, and -1 on error (`BOOL(-1).as_bool()` would loop!).
     let mut msg = MSG::default();
     // SAFETY: Standard Win32 message pump for the current thread.
     unsafe {
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

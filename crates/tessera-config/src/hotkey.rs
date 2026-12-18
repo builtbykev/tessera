@@ -222,6 +222,7 @@ mod tests {
         );
         assert_eq!(parse_hotkey("alt+-").map(|h| h.key), Ok(VirtualKey(0xBD)));
         assert_eq!(parse_hotkey("alt+=").map(|h| h.key), Ok(VirtualKey(0xBB)));
+        assert_eq!(parse_hotkey("alt++").map(|h| h.key), Ok(VirtualKey(0xBB)));
     }
 
     #[test]

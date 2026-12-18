@@ -153,8 +153,8 @@ impl TesseraEngine {
 
         // Ensure at least as many workspaces as monitors so every monitor starts active.
         while workspaces.len() < monitors.len() {
-            let next_num = workspaces.len() + 1;
-            workspaces.push(Workspace::new(next_num.to_string(), &config));
+            let next_name = next_unique_workspace_name(&workspaces);
+            workspaces.push(Workspace::new(next_name, &config));
         }
 
         let mut active_workspace_by_monitor = HashMap::new();
@@ -403,9 +403,9 @@ impl TesseraEngine {
                 let candidate = (0..self.workspaces.len())
                     .find(|idx| !self.is_workspace_visible(*idx))
                     .unwrap_or_else(|| {
-                        let next_num = self.workspaces.len() + 1;
+                        let next_name = next_unique_workspace_name(&self.workspaces);
                         self.workspaces
-                            .push(Workspace::new(next_num.to_string(), &self.config));
+                            .push(Workspace::new(next_name, &self.config));
                         self.workspaces.len() - 1
                     });
                 self.active_workspace_by_monitor.insert(mon_id, candidate);
@@ -452,6 +452,24 @@ impl TesseraEngine {
                     }
                 }
                 self.push_layout_for_monitor(mon_id, &mut cmds);
+            }
+
+            // If the previously focused window became hidden due to monitor disconnect,
+            // move focus cleanly to the active monitor's visible workspace.
+            let focus_is_hidden = self
+                .focused_window
+                .is_some_and(|id| self.windows.get(&id).map_or(true, |w| w.hidden));
+            if focus_is_hidden {
+                let fallback = self.active_workspace_idx().and_then(|ws_idx| {
+                    self.workspaces[ws_idx]
+                        .focused
+                        .or_else(|| self.workspaces[ws_idx].tiled.first().copied())
+                        .or_else(|| self.workspaces[ws_idx].floating.first().copied())
+                });
+                self.focused_window = fallback;
+                if let Some(fid) = fallback {
+                    cmds.push(PlatformCommand::FocusWindow(fid));
+                }
             }
         }
 
@@ -515,7 +533,27 @@ impl TesseraEngine {
         new_config: EngineConfig,
         workspace_names: &[String],
     ) -> Vec<PlatformCommand> {
+        let ratio_changed = (self.config.default_master_ratio - new_config.default_master_ratio)
+            .abs()
+            > f32::EPSILON;
+        let count_changed = self.config.default_master_count != new_config.default_master_count;
+
         self.config = new_config;
+        let clamped_ratio = self
+            .config
+            .default_master_ratio
+            .clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+        let clamped_count = self.config.default_master_count.clamp(1, 8);
+
+        for ws in &mut self.workspaces {
+            if ratio_changed {
+                ws.master_ratio = clamped_ratio;
+            }
+            if count_changed {
+                ws.master_count = clamped_count;
+            }
+        }
+
         for name in workspace_names {
             if self.find_workspace_idx(name).is_none() {
                 self.workspaces
@@ -1085,6 +1123,17 @@ impl TesseraEngine {
         if !placements.is_empty() {
             cmds.push(PlatformCommand::ApplyLayout(placements));
         }
+    }
+}
+
+fn next_unique_workspace_name(workspaces: &[Workspace]) -> String {
+    let mut n = 1usize;
+    loop {
+        let candidate = n.to_string();
+        if !workspaces.iter().any(|w| w.name == candidate) {
+            return candidate;
+        }
+        n = n.saturating_add(1);
     }
 }
 
@@ -1736,5 +1785,63 @@ mod tests {
         assert!(cmds
             .iter()
             .any(|c| matches!(c, PlatformCommand::ApplyLayout(_))));
+    }
+
+    #[test]
+    fn usecase_monitor_disconnect_clears_hidden_focus_to_remaining_monitor() {
+        let mut engine = TesseraEngine::new(
+            vec![
+                mon(1, 0, 0, 1920, 1040, true),
+                mon(2, 1920, 0, 1920, 1040, false),
+            ],
+            &default_workspaces(),
+            EngineConfig::default(),
+        );
+        engine.add_window(&win(1, "left.exe", 1));
+        engine.add_window(&win(2, "right.exe", 2));
+        assert_eq!(engine.focused_window(), Some(WindowId(2)));
+
+        // Unplugging monitor 2 hides W2 and MUST move focus back to visible W1 on monitor 1!
+        let cmds = engine.update_monitors(vec![mon(1, 0, 0, 1920, 1040, true)]);
+        assert_eq!(engine.focused_window(), Some(WindowId(1)));
+        assert!(cmds.contains(&PlatformCommand::FocusWindow(WindowId(1))));
+    }
+
+    #[test]
+    fn usecase_hot_reload_applies_changed_master_ratio_and_count() {
+        let mut engine = TesseraEngine::new(
+            vec![mon(1, 0, 0, 1920, 1040, true)],
+            &default_workspaces(),
+            EngineConfig::default(),
+        );
+        engine.add_window(&win(1, "a.exe", 1));
+        engine.add_window(&win(2, "b.exe", 1));
+
+        let updated = EngineConfig {
+            default_master_ratio: 0.70,
+            ..EngineConfig::default()
+        };
+        let cmds = engine.reload_config(updated, &default_workspaces());
+        let master_width = cmds.iter().find_map(|c| match c {
+            PlatformCommand::ApplyLayout(ps) => Some(ps[0].rect.width),
+            _ => None,
+        });
+        // 70% of ~1896px is > 1300px (old 55% was ~1043px)
+        assert!(master_width.is_some_and(|w| w > 1300));
+    }
+
+    #[test]
+    fn usecase_multi_monitor_auto_created_workspace_names_never_collide() {
+        // User defined a single workspace named "2" and has 2 monitors.
+        let engine = TesseraEngine::new(
+            vec![
+                mon(1, 0, 0, 1920, 1040, true),
+                mon(2, 1920, 0, 1920, 1040, false),
+            ],
+            &["2".into()],
+            EngineConfig::default(),
+        );
+        assert!(engine.workspace_tiled_windows("2").is_some());
+        assert!(engine.workspace_tiled_windows("1").is_some());
     }
 }
