@@ -18,13 +18,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run tests before release
         run: cargo test --workspace
-      - name: Build release binary
-        run: cargo build --release --bin tessera
+      - name: Build static standalone release binary
+        run: cargo build --release --target x86_64-pc-windows-msvc --bin tessera
       - name: Package release archive & SHA256 checksum
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist
-          Copy-Item target/release/tessera.exe dist/tessera.exe
+          Copy-Item target/x86_64-pc-windows-msvc/release/tessera.exe dist/tessera.exe
           Copy-Item LICENSE-MIT dist/LICENSE-MIT
           Copy-Item LICENSE-APACHE dist/LICENSE-APACHE
           Copy-Item README.md dist/README.md

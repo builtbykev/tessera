@@ -115,7 +115,7 @@ fn run_daemon(config_path: Option<PathBuf>, app_dir: &Path) -> ExitCode {
         p
     } else {
         let target = app_dir.join("config.yaml");
-        let legacy = legacy_v010_config_path();
+        let legacy = legacy_localappdata_config_path();
         if let Err(err) = ensure_config_initialized(&target, legacy.as_deref()) {
             attach_parent_console_if_present();
             eprintln!(
@@ -192,26 +192,20 @@ fn handle_autostart(sub: AutostartSubcommand, app_dir: &Path) -> ExitCode {
     }
 }
 
-/// Unified, clean application folder storing `config.yaml`, `state.json`, and (when autostart
-/// is enabled) `tessera.exe`:
-/// - Windows: `%LOCALAPPDATA%\Tessera`
-/// - Non-Windows: `$XDG_CONFIG_HOME/tessera` or `$HOME/.config/tessera`
+/// Unified, user-visible application folder storing `config.yaml`, `state.json`, and
+/// (when autostart is enabled) `tessera.exe`:
+/// - Windows: `%USERPROFILE%\.tessera`
+/// - Non-Windows: `$HOME/.tessera`
 fn default_app_dir() -> PathBuf {
-    if let Some(local) = env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local).join("Tessera");
-    }
-    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME") {
-        return PathBuf::from(xdg).join("tessera");
-    }
-    env::var_os("HOME")
+    env::var_os("USERPROFILE")
+        .or_else(|| env::var_os("HOME"))
         .map_or_else(|| PathBuf::from("."), PathBuf::from)
-        .join(".config")
-        .join("tessera")
+        .join(".tessera")
 }
 
-/// Legacy v0.1.0 config location (`%USERPROFILE%\.tessera\config.yaml`) for seamless migration.
-fn legacy_v010_config_path() -> Option<PathBuf> {
-    env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".tessera").join("config.yaml"))
+/// Previous v0.1.1-v0.1.3 config location (`%LOCALAPPDATA%\Tessera\config.yaml`) for seamless migration.
+fn legacy_localappdata_config_path() -> Option<PathBuf> {
+    env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Tessera").join("config.yaml"))
 }
 
 fn ensure_config_initialized(target: &Path, legacy: Option<&Path>) -> std::io::Result<()> {

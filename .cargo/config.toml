@@ -1,0 +1,4 @@
+[target.x86_64-pc-windows-msvc]
+# Statically link the MSVC C runtime so `tessera.exe` runs on every clean Windows 10/11 PC
+# without requiring Microsoft Visual C++ Redistributable (`VCRUNTIME140.dll`).
+rustflags = ["-C", "target-feature=+crt-static"]

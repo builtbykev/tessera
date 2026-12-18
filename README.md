@@ -52,12 +52,12 @@ Most tiling window managers on Windows trade away security, stability, or effici
 
 Tessera runs **100% locally without any server or installer**:
 
-1. Download the latest `tessera.exe` from the [GitHub Releases](https://github.com/fjhwajda/tessera/releases) page (or verify it against `SHA256SUMS.txt`).
-2. Double-click `tessera.exe` — it runs silently in the background (no console window) and automatically creates its unified data directory with a clean default configuration at:
+1. Download the latest `tessera.exe` from the [GitHub Releases](https://github.com/fjhwajda/tessera/releases) page (or verify it against `SHA256SUMS.txt`). Zero dependencies — statically linked (no Visual C++ Redistributable required).
+2. Double-click `tessera.exe` — it runs silently in the background (no console window) and automatically creates its folder with a clean default configuration at:
    ```text
-   %LOCALAPPDATA%\Tessera\config.yaml
+   %USERPROFILE%\.tessera\config.yaml
    ```
-3. *(Optional)* Enable Windows autostart — right-click the **Tessera tray icon** and click **Autostart with Windows** (or run `.\tessera.exe autostart enable`). Tessera automatically copies itself to `%LOCALAPPDATA%\Tessera\tessera.exe` and registers that permanent path in `HKCU\...\Run`, so you can safely delete the downloaded copy from `Downloads`.
+3. *(Optional)* Enable Windows autostart — right-click the **Tessera tray icon** and click **Autostart with Windows** (or run `.\tessera.exe autostart enable`). Tessera automatically copies itself to `%USERPROFILE%\.tessera\tessera.exe` and registers that permanent path in `HKCU\...\Run`, so you can safely delete the downloaded copy from `Downloads`.
 4. **Updating Tessera:** Simply download a newer `tessera.exe` and double-click it — it cleanly hands off from any older running version, automatically refreshes the autostart binary if enabled, and preserves your `config.yaml` (or use **Tray Icon → Reset Config to Default** to back up your config to `.bak` and load fresh defaults).
 5. *(Tip for ultra-snappy tiling)* In Windows Settings → *Accessibility → Visual effects*, turning off **Animation effects** eliminates Windows' built-in fade/zoom open animation so new windows snap into their tiled slot instantaneously.
 
@@ -65,7 +65,7 @@ Tessera runs **100% locally without any server or installer**:
 
 ## Default Keybindings
 
-All keybindings are fully customizable in `%LOCALAPPDATA%\Tessera\config.yaml` (accessible via **Tray Icon → Open Config Folder**, and every entry in the generated `config.yaml` is documented inline).
+All keybindings are fully customizable in `%USERPROFILE%\.tessera\config.yaml` (accessible via **Tray Icon → Open Config Folder**, and every entry in the generated `config.yaml` is documented inline).
 
 ### Focus & Window Movement
 
@@ -117,12 +117,12 @@ Workspaces `1`–`4` are active by default so `Alt+5..9` stay free for other app
 ## CLI Commands
 
 ```text
-tessera                               Run Tessera silently (uses %LOCALAPPDATA%\Tessera\config.yaml)
+tessera                               Run Tessera silently (uses %USERPROFILE%\.tessera\config.yaml)
 tessera --config <path>               Run Tessera with a custom YAML config path
 tessera check-config [--config <p>]   Validate a config.yaml without starting Tessera
 tessera reset-config [--config <p>]   Back up config.yaml to .bak and write fresh defaults
 tessera print-default-config          Print the default config.yaml to stdout
-tessera autostart enable              Install to %LOCALAPPDATA%\Tessera\tessera.exe & register HKCU\...\Run
+tessera autostart enable              Install to %USERPROFILE%\.tessera\tessera.exe & register HKCU\...\Run
 tessera autostart disable             Remove Tessera from Windows user autostart
 tessera autostart status              Check whether autostart is currently enabled
 tessera restore                       Emergency command: unhide all windows from state.json
