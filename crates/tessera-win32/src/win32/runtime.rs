@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use tessera_config::{KeybindingConfig, TesseraConfig};
+use tessera_config::{KeybindingConfig, TesseraConfig, DEFAULT_CONFIG_YAML};
 use tessera_core::{Command, PlatformCommand, TesseraEngine, WindowId};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -26,20 +26,24 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    MSG, OBJID_WINDOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindowTextW, LoadIconW,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
+    IDI_APPLICATION, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, OBJID_WINDOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WNDCLASSW,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_NULL, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WNDCLASSW,
 };
 
 use crate::journal::RecoveryJournal;
 use crate::win32::{autostart, dpi, monitors, window};
 use crate::{AutostartStatus, PlatformError};
+
+const CONTROL_WINDOW_CLASS: &str = "TesseraMessageWindow";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const WM_APP_WINEVENT: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
@@ -48,10 +52,11 @@ const WM_APP_CTRL_QUIT: u32 = WM_APP + 3;
 const TRAY_ICON_ID: u32 = 1;
 const MENU_OPEN_FOLDER: usize = 1000;
 const MENU_RELOAD: usize = 1001;
-const MENU_PAUSE: usize = 1002;
-const MENU_AUTOSTART: usize = 1003;
-const MENU_RESTORE: usize = 1004;
-const MENU_QUIT: usize = 1005;
+const MENU_RESET_CONFIG: usize = 1002;
+const MENU_PAUSE: usize = 1003;
+const MENU_AUTOSTART: usize = 1004;
+const MENU_RESTORE: usize = 1005;
+const MENU_QUIT: usize = 1006;
 
 /// Suppression window preventing async `ShowWindowAsync(SW_HIDE)` feedback/bounce races.
 const SELF_HIDE_SUPPRESSION: Duration = Duration::from_millis(250);
@@ -95,7 +100,46 @@ pub(crate) fn emergency_restore_all(journal_path: &Path) {
 struct SingleInstanceGuard(HANDLE);
 
 impl SingleInstanceGuard {
-    fn acquire() -> Result<Self, PlatformError> {
+    /// Acquires the single-instance mutex. If a *different* (e.g. older) Tessera version
+    /// is currently running, cleanly asks it to restore windows & exit so updates happen
+    /// seamlessly with a single double-click. If the *same* version is already running,
+    /// displays a clear informational dialog and returns `AlreadyRunning`.
+    fn acquire_or_replace() -> Result<Self, PlatformError> {
+        if let Some(guard) = Self::try_acquire()? {
+            return Ok(guard);
+        }
+
+        let current_title = format!("Tessera {APP_VERSION}");
+        if let Some((old_hwnd, old_title)) = find_running_control_window() {
+            if old_title == current_title {
+                show_info_dialog(
+                    "Tessera",
+                    &format!("Tessera v{APP_VERSION} is already running in your system tray."),
+                );
+                return Err(PlatformError::AlreadyRunning);
+            }
+
+            // Different version is running (e.g., user launched an updated tessera.exe):
+            // ask the older instance to cleanly restore windows and exit.
+            // SAFETY: `old_hwnd` belongs to an existing Tessera control window.
+            let _ = unsafe { PostMessageW(old_hwnd, WM_APP_CTRL_QUIT, WPARAM(0), LPARAM(0)) };
+
+            for _ in 0..80 {
+                std::thread::sleep(Duration::from_millis(50));
+                if let Some(guard) = Self::try_acquire()? {
+                    return Ok(guard);
+                }
+            }
+        }
+
+        show_info_dialog(
+            "Tessera",
+            "Another instance of Tessera is already running. Please close it via the system tray first.",
+        );
+        Err(PlatformError::AlreadyRunning)
+    }
+
+    fn try_acquire() -> Result<Option<Self>, PlatformError> {
         let name = to_wide_null(OsStr::new("Local\\TesseraSingleInstanceMutex"));
         // SAFETY: `name` is null-terminated UTF-16; returned handle is owned by `SingleInstanceGuard`.
         let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }.map_err(|e| {
@@ -107,12 +151,44 @@ impl SingleInstanceGuard {
 
         // SAFETY: `GetLastError` immediately inspects the result of `CreateMutexW` on this thread.
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            // SAFETY: Close the duplicate handle before returning `AlreadyRunning`.
+            // SAFETY: Close the duplicate handle before returning.
             let _ = unsafe { CloseHandle(handle) };
-            return Err(PlatformError::AlreadyRunning);
+            return Ok(None);
         }
 
-        Ok(Self(handle))
+        Ok(Some(Self(handle)))
+    }
+}
+
+fn find_running_control_window() -> Option<(HWND, String)> {
+    let class_w = to_wide_null(OsStr::new(CONTROL_WINDOW_CLASS));
+    // SAFETY: `class_w` is null-terminated UTF-16.
+    let hwnd = unsafe { FindWindowW(PCWSTR(class_w.as_ptr()), PCWSTR::null()) }.ok()?;
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 128];
+    // SAFETY: `buf` is a valid writable UTF-16 buffer.
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    let title = if len > 0 {
+        String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())])
+    } else {
+        String::new()
+    };
+    Some((hwnd, title))
+}
+
+fn show_info_dialog(title: &str, body: &str) {
+    let title_w = to_wide_null(OsStr::new(title));
+    let body_w = to_wide_null(OsStr::new(body));
+    // SAFETY: Standard Win32 informational dialog with null-terminated UTF-16 strings.
+    unsafe {
+        let _ = MessageBoxW(
+            HWND::default(),
+            PCWSTR(body_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_OK | MB_ICONINFORMATION,
+        );
     }
 }
 
@@ -271,7 +347,7 @@ fn build_tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
         ..Default::default()
     };
 
-    let tip = "Tessera Tiling Manager";
+    let tip = format!("Tessera v{APP_VERSION}");
     for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
         *dst = src;
     }
@@ -354,6 +430,22 @@ impl RuntimeState {
                 );
             }
         }
+    }
+
+    fn reset_config_to_default(&mut self) {
+        if let Some(parent) = self.config_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if self.config_path.exists() {
+            let mut backup = self.config_path.as_os_str().to_os_string();
+            backup.push(".bak");
+            let _ = std::fs::copy(&self.config_path, PathBuf::from(backup));
+        }
+        if let Err(err) = std::fs::write(&self.config_path, DEFAULT_CONFIG_YAML) {
+            eprintln!("[tessera] failed to reset config.yaml: {err}");
+            return;
+        }
+        self.reload_config();
     }
 
     fn toggle_autostart(&self) {
@@ -455,8 +547,15 @@ pub(crate) fn run(
     config_path: &Path,
     journal_path: &Path,
 ) -> Result<(), PlatformError> {
-    // Enforce single instance BEFORE touching state.json or any windows.
-    let _instance_guard = SingleInstanceGuard::acquire()?;
+    // Enforce single instance (and seamlessly hand off if a newer version replaced an older one)
+    // BEFORE touching state.json, autostart binary, or any windows.
+    let _instance_guard = SingleInstanceGuard::acquire_or_replace()?;
+
+    // If Autostart is active and user launched a freshly downloaded binary (e.g., from Downloads),
+    // automatically refresh `%LOCALAPPDATA%\Tessera\tessera.exe` so the next reboot runs this version.
+    if let Ok(exe) = std::env::current_exe() {
+        autostart::sync_autostart_binary_if_enabled(&exe, app_dir);
+    }
 
     dpi::enable_per_monitor_v2_dpi();
 
@@ -638,7 +737,8 @@ unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
 }
 
 fn create_control_window() -> Result<HWND, PlatformError> {
-    let class_name = to_wide_null(OsStr::new("TesseraMessageWindow"));
+    let class_name = to_wide_null(OsStr::new(CONTROL_WINDOW_CLASS));
+    let window_title = to_wide_null(OsStr::new(&format!("Tessera {APP_VERSION}")));
     // SAFETY: `GetModuleHandleW(None)` returns the current executable's HMODULE.
     let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }
         .map(Into::into)
@@ -652,13 +752,13 @@ fn create_control_window() -> Result<HWND, PlatformError> {
         ..Default::default()
     };
 
-    // SAFETY: `wc` is properly initialized with null-terminated class name.
+    // SAFETY: `wc` is properly initialized with null-terminated class name and versioned title.
     unsafe {
         let _ = RegisterClassW(&wc);
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             PCWSTR(class_name.as_ptr()),
-            PCWSTR(class_name.as_ptr()),
+            PCWSTR(window_title.as_ptr()),
             WINDOW_STYLE::default(),
             0,
             0,
@@ -716,6 +816,7 @@ unsafe extern "system" fn wnd_proc(
             with_runtime(|rt| match menu_id {
                 MENU_OPEN_FOLDER => rt.open_config_folder(hwnd),
                 MENU_RELOAD => rt.reload_config(),
+                MENU_RESET_CONFIG => rt.reset_config_to_default(),
                 MENU_PAUSE => rt.handle_command(Command::TogglePause),
                 MENU_AUTOSTART => rt.toggle_autostart(),
                 MENU_RESTORE => rt.restore_all_windows(),
@@ -759,8 +860,10 @@ fn show_tray_menu(hwnd: HWND) {
             Ok(AutostartStatus::Enabled(_))
         );
 
+        let header_txt = to_wide_null(OsStr::new(&format!("Tessera v{APP_VERSION}")));
         let open_txt = to_wide_null(OsStr::new("Open Config Folder"));
         let reload_txt = to_wide_null(OsStr::new("Reload Config"));
+        let reset_txt = to_wide_null(OsStr::new("Reset Config to Default"));
         let pause_txt = to_wide_null(OsStr::new(if is_paused {
             "Resume Tiling"
         } else {
@@ -770,8 +873,17 @@ fn show_tray_menu(hwnd: HWND) {
         let restore_txt = to_wide_null(OsStr::new("Restore All Windows"));
         let quit_txt = to_wide_null(OsStr::new("Quit Tessera"));
 
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(header_txt.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_FOLDER, PCWSTR(open_txt.as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, MENU_RELOAD, PCWSTR(reload_txt.as_ptr()));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            MENU_RESET_CONFIG,
+            PCWSTR(reset_txt.as_ptr()),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_PAUSE, PCWSTR(pause_txt.as_ptr()));
         let _ = AppendMenuW(
             menu,
@@ -800,6 +912,8 @@ fn show_tray_menu(hwnd: HWND) {
                 hwnd,
                 None,
             );
+            // Required by Win32 `TrackPopupMenu` so the tray menu dismisses cleanly on outside click.
+            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         }
         let _ = DestroyMenu(menu);
     }

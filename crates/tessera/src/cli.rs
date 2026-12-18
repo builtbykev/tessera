@@ -5,6 +5,7 @@ use std::path::PathBuf;
 pub(crate) enum CliAction {
     Run { config_path: Option<PathBuf> },
     CheckConfig { config_path: Option<PathBuf> },
+    ResetConfig { config_path: Option<PathBuf> },
     PrintDefaultConfig,
     Autostart(AutostartSubcommand),
     Restore,
@@ -48,6 +49,10 @@ where
         "check-config" => {
             let config_path = parse_optional_config_flag(&items[1..])?;
             Ok(CliAction::CheckConfig { config_path })
+        }
+        "reset-config" => {
+            let config_path = parse_optional_config_flag(&items[1..])?;
+            Ok(CliAction::ResetConfig { config_path })
         }
         "autostart" => {
             if items.len() != 2 {
@@ -96,6 +101,7 @@ USAGE:
     tessera                              Start Tessera using default config.yaml
     tessera --config <path>              Start Tessera using a custom config.yaml
     tessera check-config [--config <p>]  Validate a config.yaml and exit
+    tessera reset-config [--config <p>]  Back up existing config.yaml (.bak) & write fresh defaults
     tessera print-default-config         Print the default config.yaml to stdout
     tessera autostart enable             Enable user-level Windows autostart (HKCU\\...\\Run)
     tessera autostart disable            Disable user-level Windows autostart
@@ -130,6 +136,10 @@ mod tests {
             Ok(CliAction::CheckConfig {
                 config_path: Some(PathBuf::from("my.yaml"))
             })
+        );
+        assert_eq!(
+            parse_args(["reset-config"]),
+            Ok(CliAction::ResetConfig { config_path: None })
         );
         assert_eq!(
             parse_args(["autostart", "enable"]),

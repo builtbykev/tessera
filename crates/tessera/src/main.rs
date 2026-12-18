@@ -67,6 +67,27 @@ fn main() -> ExitCode {
                 }
             }
         }
+        CliAction::ResetConfig { config_path } => {
+            let path = config_path.unwrap_or_else(|| app_dir.join("config.yaml"));
+            match reset_config_file(&path) {
+                Ok(backed_up) => {
+                    if backed_up {
+                        println!(
+                            "Backed up previous config to `{}.bak` and wrote fresh defaults to `{}`.",
+                            path.display(),
+                            path.display()
+                        );
+                    } else {
+                        println!("Wrote fresh default config to `{}`.", path.display());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("failed to reset config `{}`: {err}", path.display());
+                    ExitCode::FAILURE
+                }
+            }
+        }
         CliAction::Autostart(sub) => handle_autostart(sub, &app_dir),
         CliAction::Restore => {
             let journal_path = app_dir.join("state.json");
@@ -81,44 +102,46 @@ fn main() -> ExitCode {
                 }
             }
         }
-        CliAction::Run { config_path } => {
-            let journal_path = app_dir.join("state.json");
-            // Install the emergency panic hook before doing any window operations.
-            install_emergency_panic_hook(journal_path.clone());
-
-            let path = if let Some(p) = config_path {
-                p
-            } else {
-                let target = app_dir.join("config.yaml");
-                let legacy = legacy_v010_config_path();
-                if let Err(err) = ensure_config_initialized(&target, legacy.as_deref()) {
-                    attach_parent_console_if_present();
-                    eprintln!(
-                        "failed to initialize config at `{}`: {err}",
-                        target.display()
-                    );
-                    return ExitCode::FAILURE;
-                }
-                target
-            };
-
-            let config = match TesseraConfig::load_from_path(&path) {
-                Ok(c) => c,
-                Err(err) => {
-                    attach_parent_console_if_present();
-                    eprintln!("failed to load config `{}`: {err}", path.display());
-                    return ExitCode::FAILURE;
-                }
-            };
-
-            if let Err(err) = run_event_loop(config, &app_dir, &path, &journal_path) {
-                attach_parent_console_if_present();
-                eprintln!("tessera runtime error: {err}");
-                return ExitCode::FAILURE;
-            }
-            ExitCode::SUCCESS
-        }
+        CliAction::Run { config_path } => run_daemon(config_path, &app_dir),
     }
+}
+
+fn run_daemon(config_path: Option<PathBuf>, app_dir: &Path) -> ExitCode {
+    let journal_path = app_dir.join("state.json");
+    // Install the emergency panic hook before doing any window operations.
+    install_emergency_panic_hook(journal_path.clone());
+
+    let path = if let Some(p) = config_path {
+        p
+    } else {
+        let target = app_dir.join("config.yaml");
+        let legacy = legacy_v010_config_path();
+        if let Err(err) = ensure_config_initialized(&target, legacy.as_deref()) {
+            attach_parent_console_if_present();
+            eprintln!(
+                "failed to initialize config at `{}`: {err}",
+                target.display()
+            );
+            return ExitCode::FAILURE;
+        }
+        target
+    };
+
+    let config = match TesseraConfig::load_from_path(&path) {
+        Ok(c) => c,
+        Err(err) => {
+            attach_parent_console_if_present();
+            eprintln!("failed to load config `{}`: {err}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(err) = run_event_loop(config, app_dir, &path, &journal_path) {
+        attach_parent_console_if_present();
+        eprintln!("tessera runtime error: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 fn handle_autostart(sub: AutostartSubcommand, app_dir: &Path) -> ExitCode {
@@ -207,6 +230,22 @@ fn ensure_config_initialized(target: &Path, legacy: Option<&Path>) -> std::io::R
     fs::write(target, DEFAULT_CONFIG_YAML)
 }
 
+fn reset_config_file(target: &Path) -> std::io::Result<bool> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let backed_up = if target.exists() {
+        let mut backup = target.as_os_str().to_os_string();
+        backup.push(".bak");
+        fs::copy(target, PathBuf::from(backup))?;
+        true
+    } else {
+        false
+    };
+    fs::write(target, DEFAULT_CONFIG_YAML)?;
+    Ok(backed_up)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +283,24 @@ mod tests {
         if let Ok(cfg) = cfg {
             assert_eq!(cfg.engine.inner_gap, 14);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_config_file_backs_up_old_and_writes_fresh_default() {
+        let dir = temp_dir("reset");
+        let target = dir.join("Tessera").join("config.yaml");
+        let _ = fs::create_dir_all(target.parent().unwrap_or(&dir));
+        let _ = fs::write(&target, "old custom content");
+
+        assert_eq!(reset_config_file(&target).ok(), Some(true));
+        let backup = dir.join("Tessera").join("config.yaml.bak");
+        assert!(backup.exists());
+        assert_eq!(
+            fs::read_to_string(&backup).ok().as_deref(),
+            Some("old custom content")
+        );
+        assert!(TesseraConfig::load_from_path(&target).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }

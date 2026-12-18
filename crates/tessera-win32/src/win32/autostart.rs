@@ -52,20 +52,24 @@ pub(crate) fn install_and_enable_autostart(
     let registered_path = if src_canon == dst_canon {
         target_exe
     } else {
-        match fs::copy(exe_path, &target_exe) {
-            Ok(_) => target_exe,
-            Err(_) if target_exe.exists() => target_exe,
-            Err(e) => {
-                return Err(PlatformError::Win32 {
-                    operation: "copy(tessera.exe -> LocalAppData)",
-                    detail: e.to_string(),
-                });
-            }
-        }
+        fs::copy(exe_path, &target_exe).map_err(|e| PlatformError::Win32 {
+            operation: "copy(tessera.exe -> LocalAppData)",
+            detail: e.to_string(),
+        })?;
+        target_exe
     };
 
     enable_autostart(&registered_path)?;
     Ok(registered_path)
+}
+
+/// If user autostart is currently enabled and the running binary is outside `install_dir`,
+/// refreshes `install_dir\tessera.exe` so subsequent logins always run the latest version.
+pub(crate) fn sync_autostart_binary_if_enabled(exe_path: &Path, install_dir: &Path) {
+    if !matches!(autostart_status(), Ok(AutostartStatus::Enabled(_))) {
+        return;
+    }
+    let _ = install_and_enable_autostart(exe_path, install_dir);
 }
 
 /// Opens `dir` in Windows Explorer so the user can edit `config.yaml` with one click.

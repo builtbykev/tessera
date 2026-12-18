@@ -58,7 +58,8 @@ Tessera runs **100% locally without any server or installer**:
    %LOCALAPPDATA%\Tessera\config.yaml
    ```
 3. *(Optional)* Enable Windows autostart — right-click the **Tessera tray icon** and click **Autostart with Windows** (or run `.\tessera.exe autostart enable`). Tessera automatically copies itself to `%LOCALAPPDATA%\Tessera\tessera.exe` and registers that permanent path in `HKCU\...\Run`, so you can safely delete the downloaded copy from `Downloads`.
-4. *(Tip for ultra-snappy tiling)* In Windows Settings → *Accessibility → Visual effects*, turning off **Animation effects** eliminates Windows' built-in fade/zoom open animation so new windows snap into their tiled slot instantaneously.
+4. **Updating Tessera:** Simply download a newer `tessera.exe` and double-click it — it cleanly hands off from any older running version, automatically refreshes the autostart binary if enabled, and preserves your `config.yaml` (or use **Tray Icon → Reset Config to Default** to back up your config to `.bak` and load fresh defaults).
+5. *(Tip for ultra-snappy tiling)* In Windows Settings → *Accessibility → Visual effects*, turning off **Animation effects** eliminates Windows' built-in fade/zoom open animation so new windows snap into their tiled slot instantaneously.
 
 ---
 
@@ -119,6 +120,7 @@ Workspaces `1`–`4` are active by default so `Alt+5..9` stay free for other app
 tessera                               Run Tessera silently (uses %LOCALAPPDATA%\Tessera\config.yaml)
 tessera --config <path>               Run Tessera with a custom YAML config path
 tessera check-config [--config <p>]   Validate a config.yaml without starting Tessera
+tessera reset-config [--config <p>]   Back up config.yaml to .bak and write fresh defaults
 tessera print-default-config          Print the default config.yaml to stdout
 tessera autostart enable              Install to %LOCALAPPDATA%\Tessera\tessera.exe & register HKCU\...\Run
 tessera autostart disable             Remove Tessera from Windows user autostart
