@@ -18,7 +18,7 @@ jobs:
     name: Core & Config Tests (Linux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -36,7 +36,7 @@ jobs:
     env:
       RUSTFLAGS: "-Dwarnings -C target-feature=+crt-static"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -48,7 +48,7 @@ jobs:
       - name: Build static standalone release binary
         run: cargo build --release --target x86_64-pc-windows-msvc --bin tessera
       - name: Upload Windows binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tessera-windows-x86_64
           path: target/x86_64-pc-windows-msvc/release/tessera.exe
