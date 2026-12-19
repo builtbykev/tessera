@@ -210,9 +210,9 @@ See [SECURITY.md](SECURITY.md) for our complete security architecture and vulner
 
 ---
 
-## Support the Project
+## Support
 
-If Tessera makes your daily Windows workflow faster, cleaner, and fun, consider supporting its development:
+Tessera is completely free and open-source. If you find it useful and ever feel like buying me a coffee, it's always appreciated — no pressure at all:
 
 - **Buy Me a Coffee:** [buymeacoffee.com/fjhw](https://buymeacoffee.com/fjhw)
 
