@@ -3,16 +3,23 @@ updates:
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     groups:
       rust-dependencies:
         patterns:
           - "*"
+    ignore:
+      # Skip breaking major upgrades across Rust crates (security alerts still apply)
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # In pre-1.0 `windows`, minor bumps are breaking Win32 binding changes
+      - dependency-name: "windows"
+        update-types: ["version-update:semver-minor"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     groups:
       github-actions:
         patterns:
