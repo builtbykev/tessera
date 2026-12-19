@@ -533,7 +533,10 @@ impl RuntimeState {
             }
             EVENT_SYSTEM_MOVESIZEEND => {
                 let target_mon = window::monitor_of_window(hwnd);
-                let cmds = self.engine.on_window_move_size_end(id, target_mon);
+                let visible_rect = window::get_window_visible_rect(hwnd);
+                let cmds = self
+                    .engine
+                    .on_window_move_size_end(id, target_mon, visible_rect);
                 self.dispatch_platform_commands(cmds);
             }
             _ => {}

@@ -68,6 +68,45 @@ pub(crate) fn monitor_of_window(hwnd: HWND) -> MonitorId {
     MonitorId(hmon.0 as isize)
 }
 
+/// Returns the visible screen-space bounding box of `hwnd` (using `DWMWA_EXTENDED_FRAME_BOUNDS`
+/// so Windows 10/11 invisible drop shadows do not skew mouse-drag resize math).
+pub(crate) fn get_window_visible_rect(hwnd: HWND) -> Option<Rect> {
+    let mut rect = RECT::default();
+    // SAFETY: Read-only DWM / Win32 rect query with valid out-pointer.
+    let ok = unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return None;
+        }
+        let dwm_ok = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            std::ptr::from_mut(&mut rect).cast::<c_void>(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+            && rect.right > rect.left
+            && rect.bottom > rect.top;
+
+        if dwm_ok {
+            true
+        } else {
+            GetWindowRect(hwnd, &mut rect).is_ok()
+        }
+    };
+
+    if !ok {
+        return None;
+    }
+
+    let r = Rect::new(
+        rect.left,
+        rect.top,
+        rect.right.saturating_sub(rect.left),
+        rect.bottom.saturating_sub(rect.top),
+    );
+    r.is_valid().then_some(r)
+}
+
 /// Checks once whether Tessera itself is running elevated (standard deployment is non-elevated).
 pub(crate) fn is_self_elevated() -> bool {
     // SAFETY: `GetCurrentProcess` returns a pseudo-handle that does not need closing.

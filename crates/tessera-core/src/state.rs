@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use crate::layout::{
-    compute_layout, find_neighbor, find_neighbor_rect, LayoutParams, MAX_MASTER_RATIO,
-    MIN_MASTER_RATIO,
+    compute_layout_weighted, find_neighbor, find_neighbor_rect, usable_area, LayoutParams,
+    MAX_MASTER_RATIO, MIN_MASTER_RATIO,
 };
 use crate::rules::{RuleAction, WindowRule};
 use crate::types::{
@@ -36,6 +36,12 @@ impl Default for EngineConfig {
     }
 }
 
+/// Minimum pixel delta required before treating a mouse drag as a deliberate resize
+/// (avoids reacting to 1-2 px DWM rounding jitter during normal titlebar drags).
+const MOUSE_RESIZE_THRESHOLD_PX: i32 = 3;
+/// Minimum weight share preserved for any individual stack window during mouse resize.
+const MIN_STACK_WEIGHT: f32 = 0.20;
+
 #[derive(Debug, Clone)]
 struct Workspace {
     name: String,
@@ -47,6 +53,7 @@ struct Workspace {
     mode: LayoutMode,
     master_ratio: f32,
     master_count: usize,
+    stack_weights: Vec<f32>,
 }
 
 impl Workspace {
@@ -63,6 +70,19 @@ impl Workspace {
                 .default_master_ratio
                 .clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO),
             master_count: config.default_master_count.max(1),
+            stack_weights: Vec::new(),
+        }
+    }
+
+    fn reset_stack_weights(&mut self) {
+        let stack_len = self.tiled.len().saturating_sub(self.master_count.max(1));
+        self.stack_weights = vec![1.0; stack_len];
+    }
+
+    fn ensure_stack_weights(&mut self) {
+        let stack_len = self.tiled.len().saturating_sub(self.master_count.max(1));
+        if self.stack_weights.len() != stack_len {
+            self.stack_weights = vec![1.0; stack_len];
         }
     }
 
@@ -85,6 +105,7 @@ impl Workspace {
         let mut removed = false;
         if let Some(pos) = self.tiled.iter().position(|&w| w == id) {
             self.tiled.remove(pos);
+            self.reset_stack_weights();
             removed = true;
             if self.focused == Some(id) {
                 self.focused = self
@@ -275,6 +296,7 @@ impl TesseraEngine {
             self.workspaces[target_ws_idx].floating.push(id);
         } else {
             self.workspaces[target_ws_idx].tiled.push(id);
+            self.workspaces[target_ws_idx].reset_stack_weights();
         }
 
         self.windows.insert(
@@ -478,12 +500,17 @@ impl TesseraEngine {
 
     /// Handles the end of a mouse move/resize drag on `id`.
     ///
-    /// Floating windows remain completely free; tiled windows either move to `new_monitor`'s
-    /// active workspace (if dragged across monitors) or snap cleanly back into their tiled slot.
+    /// - Floating windows remain completely free.
+    /// - Tiled windows dragged to another monitor move cleanly to that monitor's active workspace.
+    /// - Tiled windows resized via border drag on the same monitor update `master_ratio` (for
+    ///   Master ↔ Stack resizes) and/or `stack_weights` (for adjacent Stack ↔ Stack resizes),
+    ///   then re-layout all neighbors cleanly to the new shared border!
+    /// - Tiled windows merely dragged by titlebar (no size change) snap cleanly back into place.
     pub fn on_window_move_size_end(
         &mut self,
         id: WindowId,
         new_monitor: MonitorId,
+        new_rect: Option<Rect>,
     ) -> Vec<PlatformCommand> {
         if self.paused {
             return Vec::new();
@@ -502,6 +529,7 @@ impl TesseraEngine {
             if target_ws_idx != src_ws_idx {
                 self.workspaces[src_ws_idx].remove_window(id);
                 self.workspaces[target_ws_idx].tiled.push(id);
+                self.workspaces[target_ws_idx].reset_stack_weights();
                 self.workspaces[target_ws_idx].focused = Some(id);
                 if let Some(m) = self.windows.get_mut(&id) {
                     m.workspace_idx = target_ws_idx;
@@ -519,12 +547,158 @@ impl TesseraEngine {
             }
         }
 
-        // Same monitor: snap tiled window cleanly back into its tiled slot.
-        let mut cmds = Vec::new();
-        if let Some(smon) = src_mon {
-            self.push_layout_for_monitor(smon, &mut cmds);
+        let Some(smon) = src_mon else {
+            return Vec::new();
+        };
+
+        if let Some(actual) = new_rect.filter(|r| r.is_valid()) {
+            self.apply_mouse_resize(smon, src_ws_idx, id, actual);
         }
+
+        let mut cmds = Vec::new();
+        self.push_layout_for_monitor(smon, &mut cmds);
         cmds
+    }
+
+    fn apply_mouse_resize(&mut self, mon_id: MonitorId, ws_idx: usize, id: WindowId, actual: Rect) {
+        let Some(work_area) = self.monitor_rect(mon_id) else {
+            return;
+        };
+        if self.workspaces[ws_idx].mode != LayoutMode::MasterStack {
+            return;
+        }
+        let tiled_len = self.workspaces[ws_idx].tiled.len();
+        if tiled_len < 2 {
+            return;
+        }
+        let Some(win_pos) = self.workspaces[ws_idx].tiled.iter().position(|&w| w == id) else {
+            return;
+        };
+
+        let old_placements = self.compute_monitor_placements(mon_id, ws_idx);
+        let Some(old_rect) = old_placements.iter().find(|p| p.id == id).map(|p| p.rect) else {
+            return;
+        };
+
+        let usable = usable_area(work_area, self.config.outer_gap);
+        let inner = self.config.inner_gap.max(0);
+        let orientation = self.workspaces[ws_idx].orientation;
+        let master_count = self.workspaces[ws_idx].master_count.clamp(1, tiled_len);
+        let is_master = win_pos < master_count;
+        let has_stack = master_count < tiled_len;
+
+        // 1. Primary-axis resize (Master <-> Stack divider)
+        if has_stack {
+            let (old_primary, actual_primary, usable_primary) = match orientation {
+                Orientation::MasterLeft | Orientation::MasterRight => {
+                    (old_rect.width, actual.width, usable.width)
+                }
+                Orientation::MasterTop | Orientation::MasterBottom => {
+                    (old_rect.height, actual.height, usable.height)
+                }
+            };
+
+            if (actual_primary - old_primary).abs() >= MOUSE_RESIZE_THRESHOLD_PX {
+                let eff_gap = inner.clamp(0, (usable_primary - 2).max(0));
+                let avail_primary = (usable_primary - eff_gap).max(2);
+                let new_master_px = if is_master {
+                    actual_primary
+                } else {
+                    avail_primary.saturating_sub(actual_primary)
+                };
+                let new_ratio = (new_master_px as f32) / (avail_primary as f32);
+                if new_ratio.is_finite() {
+                    self.workspaces[ws_idx].master_ratio =
+                        new_ratio.clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+                }
+            }
+        }
+
+        // 2. Secondary-axis resize (between adjacent Stack windows)
+        if !is_master && has_stack {
+            let stack_count = tiled_len - master_count;
+            let stack_idx = win_pos - master_count;
+            if stack_count >= 2 {
+                self.apply_secondary_mouse_resize(
+                    ws_idx,
+                    orientation,
+                    usable,
+                    inner,
+                    old_rect,
+                    actual,
+                    stack_count,
+                    stack_idx,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_secondary_mouse_resize(
+        &mut self,
+        ws_idx: usize,
+        orientation: Orientation,
+        usable: Rect,
+        inner: i32,
+        old_rect: Rect,
+        actual: Rect,
+        stack_count: usize,
+        stack_idx: usize,
+    ) {
+        let (old_start, old_end, old_len, act_start, act_end, act_len, usable_sec) =
+            match orientation {
+                Orientation::MasterLeft | Orientation::MasterRight => (
+                    old_rect.y,
+                    old_rect.bottom(),
+                    old_rect.height,
+                    actual.y,
+                    actual.bottom(),
+                    actual.height,
+                    usable.height,
+                ),
+                Orientation::MasterTop | Orientation::MasterBottom => (
+                    old_rect.x,
+                    old_rect.right(),
+                    old_rect.width,
+                    actual.x,
+                    actual.right(),
+                    actual.width,
+                    usable.width,
+                ),
+            };
+
+        if (act_len - old_len).abs() < MOUSE_RESIZE_THRESHOLD_PX {
+            return;
+        }
+
+        let eff_gap = inner.clamp(
+            0,
+            (usable_sec - stack_count as i32).max(0) / ((stack_count - 1) as i32).max(1),
+        );
+        let avail_sec = (usable_sec - eff_gap.saturating_mul((stack_count - 1) as i32)).max(2);
+
+        let start_delta = old_start - act_start; // > 0 means grew toward previous slot
+        let end_delta = act_end - old_end; // > 0 means grew toward next slot
+
+        self.workspaces[ws_idx].ensure_stack_weights();
+        let weights = &mut self.workspaces[ws_idx].stack_weights;
+        let total_weight: f32 = weights.iter().sum();
+
+        if end_delta.abs() >= MOUSE_RESIZE_THRESHOLD_PX && stack_idx + 1 < stack_count {
+            let dw = (end_delta as f32 / avail_sec as f32) * total_weight;
+            let pair_sum = weights[stack_idx] + weights[stack_idx + 1];
+            let max_w = (pair_sum - MIN_STACK_WEIGHT).max(MIN_STACK_WEIGHT);
+            let next_a = (weights[stack_idx] + dw).clamp(MIN_STACK_WEIGHT, max_w);
+            weights[stack_idx] = next_a;
+            weights[stack_idx + 1] = (pair_sum - next_a).max(MIN_STACK_WEIGHT);
+        } else if start_delta.abs() >= MOUSE_RESIZE_THRESHOLD_PX && stack_idx > 0 {
+            let dw = (start_delta as f32 / avail_sec as f32) * total_weight;
+            let pair_sum = weights[stack_idx - 1] + weights[stack_idx];
+            let max_w = (pair_sum - MIN_STACK_WEIGHT).max(MIN_STACK_WEIGHT);
+            let next_cur = (weights[stack_idx] + dw).clamp(MIN_STACK_WEIGHT, max_w);
+            weights[stack_idx] = next_cur;
+            weights[stack_idx - 1] = (pair_sum - next_cur).max(MIN_STACK_WEIGHT);
+        }
     }
 
     /// Hot-reloads configuration while preserving all currently managed windows and workspaces.
@@ -551,6 +725,7 @@ impl TesseraEngine {
             }
             if count_changed {
                 ws.master_count = clamped_count;
+                ws.reset_stack_weights();
             }
         }
 
@@ -813,6 +988,7 @@ impl TesseraEngine {
                 .saturating_sub(delta.unsigned_abs() as usize)
         };
         ws.master_count = next.clamp(1, 8);
+        ws.reset_stack_weights();
         let mut cmds = Vec::new();
         self.push_layout_for_monitor(mon_id, &mut cmds);
         cmds
@@ -831,9 +1007,11 @@ impl TesseraEngine {
         if managed.floating {
             ws.floating.retain(|&id| id != win_id);
             ws.tiled.push(win_id);
+            ws.reset_stack_weights();
             managed.floating = false;
         } else {
             ws.tiled.retain(|&id| id != win_id);
+            ws.reset_stack_weights();
             ws.floating.push(win_id);
             managed.floating = true;
         }
@@ -941,6 +1119,7 @@ impl TesseraEngine {
             self.workspaces[target_idx].floating.push(win_id);
         } else {
             self.workspaces[target_idx].tiled.push(win_id);
+            self.workspaces[target_idx].reset_stack_weights();
         }
         self.workspaces[target_idx].focused = Some(win_id);
 
@@ -1112,7 +1291,12 @@ impl TesseraEngine {
             return Vec::new();
         };
         let ws = &self.workspaces[ws_idx];
-        compute_layout(work_area, &ws.tiled, ws.layout_params(&self.config))
+        compute_layout_weighted(
+            work_area,
+            &ws.tiled,
+            ws.layout_params(&self.config),
+            &ws.stack_weights,
+        )
     }
 
     fn push_layout_for_monitor(&self, mon_id: MonitorId, cmds: &mut Vec<PlatformCommand>) {
@@ -1652,18 +1836,18 @@ mod tests {
 
         // Dragging floating window emits zero layout changes
         assert_eq!(
-            engine.on_window_move_size_end(WindowId(2), MonitorId(1)),
+            engine.on_window_move_size_end(WindowId(2), MonitorId(1), None),
             Vec::new()
         );
 
         // Dragging tiled window on same monitor snaps it back cleanly
-        let snap = engine.on_window_move_size_end(WindowId(1), MonitorId(1));
+        let snap = engine.on_window_move_size_end(WindowId(1), MonitorId(1), None);
         assert!(snap
             .iter()
             .any(|c| matches!(c, PlatformCommand::ApplyLayout(_))));
 
         // Dragging tiled window to monitor 2 moves it to monitor 2's active workspace ("2")
-        let moved = engine.on_window_move_size_end(WindowId(1), MonitorId(2));
+        let moved = engine.on_window_move_size_end(WindowId(1), MonitorId(2), None);
         assert!(moved
             .iter()
             .any(|c| matches!(c, PlatformCommand::ApplyLayout(_))));
@@ -1843,5 +2027,202 @@ mod tests {
         );
         assert!(engine.workspace_tiled_windows("2").is_some());
         assert!(engine.workspace_tiled_windows("1").is_some());
+    }
+
+    fn extract_placements(cmds: &[PlatformCommand]) -> Vec<crate::types::WindowPlacement> {
+        cmds.iter()
+            .rev()
+            .find_map(|c| match c {
+                PlatformCommand::ApplyLayout(ps) => Some(ps.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn usecase_mouse_resize_master_wider_and_narrower_master_left() {
+        let mut engine = TesseraEngine::new(
+            vec![mon(1, 0, 0, 1920, 1040, true)],
+            &default_workspaces(),
+            EngineConfig::default(),
+        );
+        engine.add_window(&win(1, "master.exe", 1));
+        let initial_cmds = engine.add_window(&win(2, "stack.exe", 1));
+        let initial = extract_placements(&initial_cmds);
+        let orig_master = initial[0].rect;
+        let orig_stack = initial[1].rect;
+
+        // Drag Master's right border 200px wider
+        let wider = Rect::new(
+            orig_master.x,
+            orig_master.y,
+            orig_master.width + 200,
+            orig_master.height,
+        );
+        let cmds = engine.on_window_move_size_end(WindowId(1), MonitorId(1), Some(wider));
+        let after_wider = extract_placements(&cmds);
+        assert!((after_wider[0].rect.width - (orig_master.width + 200)).abs() <= 2);
+        assert!((after_wider[1].rect.width - (orig_stack.width - 200)).abs() <= 2);
+        assert!(after_wider[0].rect.right() < after_wider[1].rect.x);
+
+        // Drag Master's right border 300px narrower than the wider state
+        let narrower = Rect::new(
+            after_wider[0].rect.x,
+            after_wider[0].rect.y,
+            after_wider[0].rect.width - 300,
+            after_wider[0].rect.height,
+        );
+        let cmds2 = engine.on_window_move_size_end(WindowId(1), MonitorId(1), Some(narrower));
+        let after_narrow = extract_placements(&cmds2);
+        assert!((after_narrow[0].rect.width - (orig_master.width - 100)).abs() <= 2);
+        assert!((after_narrow[1].rect.width - (orig_stack.width + 100)).abs() <= 2);
+    }
+
+    #[test]
+    fn usecase_mouse_resize_stack_window_updates_master_ratio() {
+        let mut engine = TesseraEngine::new(
+            vec![mon(1, 0, 0, 1920, 1040, true)],
+            &default_workspaces(),
+            EngineConfig::default(),
+        );
+        engine.add_window(&win(1, "master.exe", 1));
+        let initial_cmds = engine.add_window(&win(2, "stack.exe", 1));
+        let initial = extract_placements(&initial_cmds);
+        let orig_master = initial[0].rect;
+        let orig_stack = initial[1].rect;
+
+        // Drag Stack's left edge 150px to the left (Stack gets 150px wider, Master gets 150px narrower)
+        let wider_stack = Rect::new(
+            orig_stack.x - 150,
+            orig_stack.y,
+            orig_stack.width + 150,
+            orig_stack.height,
+        );
+        let cmds = engine.on_window_move_size_end(WindowId(2), MonitorId(1), Some(wider_stack));
+        let after = extract_placements(&cmds);
+        assert!((after[1].rect.width - (orig_stack.width + 150)).abs() <= 2);
+        assert!((after[0].rect.width - (orig_master.width - 150)).abs() <= 2);
+    }
+
+    #[test]
+    fn usecase_mouse_resize_works_in_rotated_master_top_orientation() {
+        let mut engine = TesseraEngine::new(
+            vec![mon(1, 0, 0, 1920, 1040, true)],
+            &default_workspaces(),
+            EngineConfig::default(),
+        );
+        engine.add_window(&win(1, "master.exe", 1));
+        engine.add_window(&win(2, "stack1.exe", 1));
+        engine.add_window(&win(3, "stack2.exe", 1));
+        let rot_cmds = engine.execute(Command::RotateLayout); // MasterTop
+        let initial = extract_placements(&rot_cmds);
+        let orig_master = initial[0].rect;
+        let orig_s1 = initial[1].rect;
+        let orig_s2 = initial[2].rect;
+
+        // Drag Master's bottom border 120px downward
+        let taller_master = Rect::new(
+            orig_master.x,
+            orig_master.y,
+            orig_master.width,
+            orig_master.height + 120,
+        );
+        let cmds = engine.on_window_move_size_end(WindowId(1), MonitorId(1), Some(taller_master));
+        let after_m = extract_placements(&cmds);
+        assert!((after_m[0].rect.height - (orig_master.height + 120)).abs() <= 2);
+        assert!((after_m[1].rect.height - (orig_s1.height - 120)).abs() <= 2);
+
+        // Drag Stack 1's right border 180px wider (horizontal split between Stack 1 & Stack 2)
+        let wider_s1 = Rect::new(
+            after_m[1].rect.x,
+            after_m[1].rect.y,
+            after_m[1].rect.width + 180,
+            after_m[1].rect.height,
+        );
+        let cmds2 = engine.on_window_move_size_end(WindowId(2), MonitorId(1), Some(wider_s1));
+        let after_s = extract_placements(&cmds2);
+        assert!((after_s[1].rect.width - (orig_s1.width + 180)).abs() <= 2);
+        assert!((after_s[2].rect.width - (orig_s2.width - 180)).abs() <= 2);
+    }
+
+    #[test]
+    fn usecase_mouse_resize_between_two_stack_windows_adjusts_split_cleanly() {
+        let mut engine = TesseraEngine::new(
+            vec![mon(1, 0, 0, 1920, 1040, true)],
+            &default_workspaces(),
+            EngineConfig::default(),
+        );
+        engine.add_window(&win(1, "master.exe", 1));
+        engine.add_window(&win(2, "stack1.exe", 1));
+        let initial_cmds = engine.add_window(&win(3, "stack2.exe", 1));
+        let initial = extract_placements(&initial_cmds);
+        let orig_s1 = initial[1].rect;
+        let orig_s2 = initial[2].rect;
+
+        // Drag Stack 1's bottom border 140px down -> Stack 1 grows, Stack 2 shrinks
+        let taller_s1 = Rect::new(orig_s1.x, orig_s1.y, orig_s1.width, orig_s1.height + 140);
+        let cmds = engine.on_window_move_size_end(WindowId(2), MonitorId(1), Some(taller_s1));
+        let after_1 = extract_placements(&cmds);
+        assert!((after_1[1].rect.height - (orig_s1.height + 140)).abs() <= 2);
+        assert!((after_1[2].rect.height - (orig_s2.height - 140)).abs() <= 2);
+        assert!(after_1[1].rect.bottom() < after_1[2].rect.y);
+
+        // Now drag Stack 2's top border 200px up -> Stack 2 grows back above equal split
+        let taller_s2 = Rect::new(
+            after_1[2].rect.x,
+            after_1[2].rect.y - 200,
+            after_1[2].rect.width,
+            after_1[2].rect.height + 200,
+        );
+        let cmds2 = engine.on_window_move_size_end(WindowId(3), MonitorId(1), Some(taller_s2));
+        let after_2 = extract_placements(&cmds2);
+        assert!(after_2[2].rect.height > after_2[1].rect.height);
+        assert!((after_2[2].rect.height - (orig_s2.height + 60)).abs() <= 3);
+    }
+
+    #[test]
+    fn usecase_mouse_resize_clamps_extreme_drag_and_never_overlaps() {
+        let mut engine = TesseraEngine::new(
+            vec![mon(1, 0, 0, 1920, 1040, true)],
+            &default_workspaces(),
+            EngineConfig::default(),
+        );
+        engine.add_window(&win(1, "master.exe", 1));
+        engine.add_window(&win(2, "stack1.exe", 1));
+        let initial_cmds = engine.add_window(&win(3, "stack2.exe", 1));
+        let initial = extract_placements(&initial_cmds);
+
+        // Drag Master absurdly wide (beyond screen width)
+        let extreme = Rect::new(0, 0, 5000, initial[0].rect.height);
+        let cmds = engine.on_window_move_size_end(WindowId(1), MonitorId(1), Some(extreme));
+        let after = extract_placements(&cmds);
+        // Master clamped to MAX_MASTER_RATIO (85%), Stack still keeps >= 14% width and no overlap
+        assert!(after[0].rect.width < 1700);
+        assert!(after[1].rect.width > 250);
+        assert!(after[0].rect.right() < after[1].rect.x);
+    }
+
+    #[test]
+    fn usecase_mouse_titlebar_drag_without_resize_keeps_ratio_unchanged() {
+        let mut engine = TesseraEngine::new(
+            vec![mon(1, 0, 0, 1920, 1040, true)],
+            &default_workspaces(),
+            EngineConfig::default(),
+        );
+        engine.add_window(&win(1, "master.exe", 1));
+        let initial_cmds = engine.add_window(&win(2, "stack.exe", 1));
+        let initial = extract_placements(&initial_cmds);
+        let orig_master = initial[0].rect;
+
+        // User drags Master by its titlebar (+120px x, +60px y) with IDENTICAL width & height
+        let moved_only = Rect::new(
+            orig_master.x + 120,
+            orig_master.y + 60,
+            orig_master.width,
+            orig_master.height,
+        );
+        let cmds = engine.on_window_move_size_end(WindowId(1), MonitorId(1), Some(moved_only));
+        let after = extract_placements(&cmds);
+        assert_eq!(after[0].rect, orig_master);
     }
 }

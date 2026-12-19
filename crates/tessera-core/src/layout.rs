@@ -29,6 +29,11 @@ impl Default for LayoutParams {
     }
 }
 
+/// Returns the usable inner rectangle after applying fixed `outer_gap` on all 4 sides.
+pub fn usable_area(work_area: Rect, outer_gap: i32) -> Rect {
+    inset_rect(work_area, outer_gap.max(0))
+}
+
 /// Computes deterministic, non-overlapping window rectangles for the given tiled windows.
 ///
 /// Gaps are strictly fixed (`outer_gap` is always applied, no smart-gap removal).
@@ -36,6 +41,19 @@ pub fn compute_layout(
     work_area: Rect,
     windows: &[WindowId],
     params: LayoutParams,
+) -> Vec<WindowPlacement> {
+    compute_layout_weighted(work_area, windows, params, &[])
+}
+
+/// Computes deterministic, non-overlapping window rectangles with optional per-slot `stack_weights`.
+///
+/// If `stack_weights` does not match the stack count or contains non-positive/non-finite entries,
+/// the stack falls back seamlessly to an equal split.
+pub fn compute_layout_weighted(
+    work_area: Rect,
+    windows: &[WindowId],
+    params: LayoutParams,
+    stack_weights: &[f32],
 ) -> Vec<WindowPlacement> {
     if windows.is_empty() || !work_area.is_valid() {
         return Vec::new();
@@ -65,9 +83,11 @@ pub fn compute_layout(
     // If all windows belong to the master region, divide the full usable area among them.
     if master_count == n {
         let rects = match params.orientation {
-            Orientation::MasterLeft | Orientation::MasterRight => split_vertical(usable, n, inner),
+            Orientation::MasterLeft | Orientation::MasterRight => {
+                split_vertical(usable, n, inner, &[])
+            }
             Orientation::MasterTop | Orientation::MasterBottom => {
-                split_horizontal(usable, n, inner)
+                split_horizontal(usable, n, inner, &[])
             }
         };
         return windows
@@ -83,12 +103,12 @@ pub fn compute_layout(
 
     let (master_rects, stack_rects) = match params.orientation {
         Orientation::MasterLeft | Orientation::MasterRight => (
-            split_vertical(master_area, master_count, inner),
-            split_vertical(stack_area, stack_count, inner),
+            split_vertical(master_area, master_count, inner, &[]),
+            split_vertical(stack_area, stack_count, inner, stack_weights),
         ),
         Orientation::MasterTop | Orientation::MasterBottom => (
-            split_horizontal(master_area, master_count, inner),
-            split_horizontal(stack_area, stack_count, inner),
+            split_horizontal(master_area, master_count, inner, &[]),
+            split_horizontal(stack_area, stack_count, inner, stack_weights),
         ),
     };
 
@@ -270,32 +290,79 @@ fn split_master_stack(area: Rect, ratio: f32, gap: i32, orientation: Orientation
     }
 }
 
-fn split_vertical(area: Rect, count: usize, gap: i32) -> Vec<Rect> {
+fn split_vertical(area: Rect, count: usize, gap: i32, weights: &[f32]) -> Vec<Rect> {
     if count == 0 {
         return Vec::new();
     }
     if count == 1 {
         return vec![area];
     }
-    let segments = split_axis(area.y, area.height, count, gap);
+    let segments = split_axis_weighted(area.y, area.height, count, gap, weights);
     segments
         .into_iter()
         .map(|(y, height)| Rect::new(area.x, y, area.width, height))
         .collect()
 }
 
-fn split_horizontal(area: Rect, count: usize, gap: i32) -> Vec<Rect> {
+fn split_horizontal(area: Rect, count: usize, gap: i32, weights: &[f32]) -> Vec<Rect> {
     if count == 0 {
         return Vec::new();
     }
     if count == 1 {
         return vec![area];
     }
-    let segments = split_axis(area.x, area.width, count, gap);
+    let segments = split_axis_weighted(area.x, area.width, count, gap, weights);
     segments
         .into_iter()
         .map(|(x, width)| Rect::new(x, area.y, width, area.height))
         .collect()
+}
+
+/// Divides `[start, start + total)` into `count` segments separated by `gap` proportionally
+/// to `weights` (falling back to equal division if `weights` is empty/invalid), with zero drift.
+fn split_axis_weighted(
+    start: i32,
+    total: i32,
+    count: usize,
+    gap: i32,
+    weights: &[f32],
+) -> Vec<(i32, i32)> {
+    let valid_weights = weights.len() == count
+        && weights.iter().all(|w| w.is_finite() && *w > 0.0)
+        && weights.iter().sum::<f32>() > 0.0;
+    if !valid_weights {
+        return split_axis(start, total, count, gap);
+    }
+
+    let count_i32 = i32::try_from(count).unwrap_or(i32::MAX);
+    let gaps_count = (count_i32 - 1).max(0);
+    let max_gap_total = (total - count_i32).max(0);
+    let eff_gap = if gaps_count > 0 {
+        gap.clamp(0, max_gap_total / gaps_count)
+    } else {
+        0
+    };
+
+    let avail = (total - eff_gap.saturating_mul(gaps_count)).max(count_i32);
+    let weight_sum: f32 = weights.iter().sum();
+
+    let mut out = Vec::with_capacity(count);
+    let mut cursor = start;
+    let mut remaining = avail;
+
+    for (idx, &w) in weights.iter().enumerate() {
+        let slots_left = (count - 1 - idx) as i32;
+        let size = if slots_left == 0 {
+            remaining.max(1)
+        } else {
+            let ideal = ((avail as f32) * (w / weight_sum)).round() as i32;
+            ideal.clamp(1, (remaining - slots_left).max(1))
+        };
+        out.push((cursor, size));
+        remaining = remaining.saturating_sub(size);
+        cursor = cursor.saturating_add(size).saturating_add(eff_gap);
+    }
+    out
 }
 
 /// Divides `[start, start + total)` into `count` segments separated by `gap` without rounding drift.
@@ -550,5 +617,20 @@ mod tests {
             find_neighbor(&out, WindowId(3), Direction::Up),
             Some(WindowId(1))
         );
+    }
+
+    #[test]
+    fn weighted_stack_layout_respects_weights_and_has_zero_drift() {
+        let params = LayoutParams::default();
+        let ids = [WindowId(1), WindowId(2), WindowId(3)];
+        let out = compute_layout_weighted(SCREEN, &ids, params, &[1.5, 0.5]);
+        assert_no_overlaps_and_in_bounds(SCREEN, &out);
+        // Stack 1 has 3x the weight of Stack 2
+        let s1 = out[1].rect;
+        let s2 = out[2].rect;
+        assert!(s1.height > s2.height * 2);
+        // Bottom of Stack 2 aligns cleanly with the outer-gap bottom edge
+        assert_eq!(s2.bottom(), SCREEN.bottom() - params.outer_gap);
+        assert_eq!(s2.y - s1.bottom(), params.inner_gap);
     }
 }

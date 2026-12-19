@@ -43,7 +43,7 @@ Most tiling window managers on Windows trade away security, stability, or effici
 ## Features
 
 ### Layout & Ergonomics
-- **Master-Stack Tiling:** Primary master window alongside an evenly divided stack, with live master ratio resizing (`Alt+-` / `Alt+=`) and master promotion (`Alt+Enter`).
+- **Master-Stack Tiling:** Primary master window alongside an evenly divided stack, with live master ratio resizing via keyboard (`Alt+-` / `Alt+=`) or **direct mouse border dragging** (resize Master ↔ Stack and Stack ↔ Stack across all 4 rotations) and master promotion (`Alt+Enter`).
 - **90° Layout Rotation (`Alt+R`):** Cycle smoothly through `MasterLeft` → `MasterTop` → `MasterRight` → `MasterBottom`.
 - **Monocle Mode (`Alt+M`):** Give the active window the full usable workspace area and cycle through windows with `Alt+H/J/K/L`.
 - **Geometric Focus & Swapping (`Alt+H/J/K/L` & `Alt+Shift+H/J/K/L`):** Spatial neighbor resolution automatically moves focus or swaps windows intuitively across all 4 rotations.
