@@ -1,0 +1,41 @@
+name: Feature Idea
+description: Propose a lightweight, security-compatible idea for Tessera.
+title: "[Idea]: "
+labels: ["idea", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Tessera is strictly **security-first, offline, and minimalist**.
+        Not all ideas will be accepted — ideas that introduce bloat, global keyboard hooks, network ports, or command execution are out of scope. Please read [CONTRIBUTING.md](https://github.com/fjhwajda/tessera/blob/main/CONTRIBUTING.md) first.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Workflow Need
+      description: What concrete daily workflow problem does this idea solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Behavior
+      description: Describe the simplest, cleanest behavior (and any YAML option if applicable).
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: security_checklist
+    attributes:
+      label: Security & Minimalism Check
+      description: Confirm your idea fits Tessera's core design constraints.
+      options:
+        - label: Does NOT require Administrator privileges, DLL injection, or undocumented COM hacks.
+          required: true
+        - label: Does NOT require global `WH_KEYBOARD_LL` keyboard hooks, open network/IPC ports, or executing external commands from `config.yaml`.
+          required: true
+        - label: Does NOT add UI bloat (no status bar, WebView, plugin runtime, or animations engine).
+          required: true
+        - label: I understand Tessera is maintainer-curated and ideas may be declined to keep the project minimal and secure.
+          required: true

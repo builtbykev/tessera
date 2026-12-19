@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/fjhwajda/tessera/security/advisories/new
+    about: Privately report a security vulnerability or crash that could lose windows.

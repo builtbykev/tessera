@@ -1,6 +1,6 @@
 # Tessera
 
-**A security-first, ultra-lightweight Master-Stack tiling window manager for Windows — built in Rust.**
+**A security-first, ultra-lightweight Master-Stack & Monocle tiling window manager for Windows — built in Rust.**
 
 [![CI](https://github.com/fjhwajda/tessera/actions/workflows/ci.yml/badge.svg)](https://github.com/fjhwajda/tessera/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
@@ -23,27 +23,47 @@ Most tiling window managers on Windows trade away security, stability, or effici
 | **Privileges** | Often requires Admin / UIPI workarounds | **Standard user only** (gracefully ignores elevated windows) |
 | **Memory Safety** | Mixed FFI and state logic | **`#![forbid(unsafe_code)]`** in `core` & `config`; audited RAII `unsafe` isolated in `tessera-win32` |
 | **Crash Recovery** | Hidden windows stay invisible after crashes | **Atomic recovery journal + panic hook + `tessera restore`** |
-| **Footprint** | Bundled status bars, WebViews, animations | **100% event-driven, 0% idle CPU, single tiny `.exe`** |
+| **Footprint** | Bundled status bars, WebViews, animations | **100% event-driven, 0% idle CPU, single standalone ~600 KB `.exe`** |
+
+---
+
+## Layout Modes at a Glance
+
+```text
+  Master-Stack (Default)       Rotated 90° (Alt + R)          Monocle Mode (Alt + M)
+  ┌───────────┬─────────┐      ┌─────────────────────┐        ┌─────────────────────┐
+  │           │ Stack 1 │      │       Master        │        │                     │
+  │  Master   ├─────────┤  ──► ├──────────┬──────────┤        │    Active Window    │
+  │           │ Stack 2 │      │ Stack 1  │ Stack 2  │        │  (Alt+J/K to cycle) │
+  └───────────┴─────────┘      └──────────┴──────────┘        └─────────────────────┘
+```
 
 ---
 
 ## Features
 
-- **Master-Stack Layout:** One primary master window plus a clean stack of secondary windows.
-- **90° Layout Rotation (`Alt+R`):** Cycle seamlessly through `MasterLeft` → `MasterTop` → `MasterRight` → `MasterBottom`.
-- **Monocle Mode (`Alt+M`):** Maximize the active window cleanly inside the work area and flip through workspace windows with focus keys.
-- **Geometric Navigation & Swapping (`Alt+H/J/K/L` & `Alt+Shift+H/J/K/L`):** Spatial neighbor resolution automatically moves focus or swaps windows intuitively across all 4 rotations (e.g., moving left from the stack promotes into Master, moving up/down reorders within the stack).
+### Layout & Ergonomics
+- **Master-Stack Tiling:** Primary master window alongside an evenly divided stack, with live master ratio resizing (`Alt+-` / `Alt+=`) and master promotion (`Alt+Enter`).
+- **90° Layout Rotation (`Alt+R`):** Cycle smoothly through `MasterLeft` → `MasterTop` → `MasterRight` → `MasterBottom`.
+- **Monocle Mode (`Alt+M`):** Give the active window the full usable workspace area and cycle through windows with `Alt+H/J/K/L`.
+- **Geometric Focus & Swapping (`Alt+H/J/K/L` & `Alt+Shift+H/J/K/L`):** Spatial neighbor resolution automatically moves focus or swaps windows intuitively across all 4 rotations.
+- **Fixed Gaps & Crisp Borders:** Configurable `inner_gap` and `outer_gap` in YAML, with accurate Windows 10/11 invisible drop-shadow compensation (`DWMWA_EXTENDED_FRAME_BOUNDS`).
+- **Floating Toggle (`Alt+Shift+F`):** Detach any window from tiling freely and snap it back whenever you want.
+
+### Workspaces & Multi-Monitor
 - **Workspaces (`1`–`4` enabled by default, `5`–`9` pre-configured & commented out, up to 32 supported):**
   - Switch workspace (`Alt+1..4`)
   - Move window **and follow** (`Alt+Shift+1..4`)
   - Move window **without following** (`Ctrl+Alt+1..4`)
   - Clean hiding of inactive workspaces (plus optional `minimize` ultra-safe mode).
-- **Fixed Gaps:** Configurable `inner_gap` and `outer_gap` in YAML, with accurate Windows 10/11 invisible drop-shadow compensation (`DWMWA_EXTENDED_FRAME_BOUNDS`).
 - **Multi-Monitor & Per-Monitor DPI (`PerMonitorV2`):** Handles mixed scaling (e.g., 100% + 150%) and live monitor connect/disconnect (`WM_DISPLAYCHANGE`).
-- **Floating Toggle (`Alt+Shift+F`)** & **Window Rules** (`ignore`, `float`, `workspace`) by process name, window class, or title.
-- **Hot-Reload (`Alt+Shift+R`):** Reload `config.yaml` on the fly with atomic rollback if a syntax error is detected.
-- **Crash Recovery:** Custom panic hook, shutdown handlers, startup recovery, and `tessera restore`.
+- **Declarative Window Rules:** Match by process name, window class, or title (`ignore`, `float`, `workspace`) with ReDoS-safe wildcard matching.
+
+### Security & Reliability
+- **Hot-Reload (`Alt+Shift+R`):** Reload `config.yaml` live with atomic rollback if a typo or syntax error is detected.
+- **Crash-Safe Recovery:** Custom panic hook, Windows shutdown handlers, startup orphan recovery, and emergency `tessera restore`.
 - **Transparent Autostart:** Native user-level autostart via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` — starts **only** Tessera itself.
+- **Seamless Updates:** Launching a newer `tessera.exe` cleanly hands off from any older running instance and refreshes the autostart binary automatically.
 - **Optional Close Window (`Alt+Q`):** Supported via safe `WM_CLOSE`, **disabled by default** in `config.yaml`.
 
 ---
@@ -58,7 +78,7 @@ Tessera runs **100% locally without any server or installer**:
    %USERPROFILE%\.tessera\config.yaml
    ```
 3. *(Optional)* Enable Windows autostart — right-click the **Tessera tray icon** and click **Autostart with Windows** (or run `.\tessera.exe autostart enable`). Tessera automatically copies itself to `%USERPROFILE%\.tessera\tessera.exe` and registers that permanent path in `HKCU\...\Run`, so you can safely delete the downloaded copy from `Downloads`.
-4. **Updating Tessera:** Simply download a newer `tessera.exe` and double-click it — it cleanly hands off from any older running version, automatically refreshes the autostart binary if enabled, and preserves your `config.yaml` (or use **Tray Icon → Reset Config to Default** to back up your config to `.bak` and load fresh defaults).
+4. **Updating Tessera:** Download a newer `tessera.exe` and double-click it — it cleanly hands off from any older running version, automatically refreshes the autostart binary if enabled, and preserves your `config.yaml` (or use **Tray Icon → Reset Config to Default** to back up your config to `.bak` and load fresh defaults).
 5. *(Tip for ultra-snappy tiling)* In Windows Settings → *Accessibility → Visual effects*, turning off **Animation effects** eliminates Windows' built-in fade/zoom open animation so new windows snap into their tiled slot instantaneously.
 
 ---
@@ -191,6 +211,16 @@ keybindings:
 
 ---
 
+## Bugs, Feature Ideas & Scope Policy
+
+Tessera is intentionally focused on **security, reliability, and minimalism**.
+
+- **Found a bug?** Open a [Bug Report](https://github.com/fjhwajda/tessera/issues/new?template=bug_report.yml).
+- **Have an idea?** Submit a [Feature Idea](https://github.com/fjhwajda/tessera/issues/new?template=feature_idea.yml) — please read [CONTRIBUTING.md](CONTRIBUTING.md) first. Ideas that require global keyboard hooks (`WH_KEYBOARD_LL`), elevated privileges, open network ports, shell execution, or UI bloat are intentionally out of scope.
+- **Security issue?** Report it privately via [GitHub Security Advisories](https://github.com/fjhwajda/tessera/security/advisories/new) (see [SECURITY.md](SECURITY.md)).
+
+---
+
 ## Building from Source & Running Tests
 
 Tessera's architecture separates the pure-Rust core & config crates (`#![forbid(unsafe_code)]`) from the minimal Win32 platform layer, so the entire core and configuration test suite runs on both **Linux** and **Windows**:
@@ -202,17 +232,15 @@ cargo test --workspace
 # Run strict Clippy lints
 cargo clippy --workspace --all-targets
 
-# Build optimized Windows release binary (on Windows)
-cargo build --release --bin tessera
+# Build optimized standalone Windows release binary (on Windows)
+cargo build --release --target x86_64-pc-windows-msvc --bin tessera
 ```
-
-See [SECURITY.md](SECURITY.md) for our complete security architecture and vulnerability reporting policy.
 
 ---
 
 ## Support
 
-Tessera is completely free and open-source. If you find it useful and ever feel like buying me a coffee, it's always appreciated — no pressure at all:
+Tessera is completely free and open-source. If you find it useful and ever feel like buying me a coffee, it's always appreciated:
 
 - **Buy Me a Coffee:** [buymeacoffee.com/fjhw](https://buymeacoffee.com/fjhw)
 

@@ -27,15 +27,15 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindowTextW, LoadIconW,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-    IDI_APPLICATION, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, OBJID_WINDOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_NULL, WM_QUERYENDSESSION,
-    WM_RBUTTONUP, WNDCLASSW,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, HICON,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MB_ICONINFORMATION, MB_OK, MF_CHECKED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, OBJID_WINDOW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY,
+    WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW,
 };
 
 use crate::journal::RecoveryJournal;
@@ -335,6 +335,28 @@ impl Drop for TrayIconGuard {
     }
 }
 
+fn load_app_tray_icon() -> HICON {
+    // SAFETY: Loads the shared embedded Resource ID 1 (`assets/tessera.ico`) at 16x16 for the
+    // system tray (`LR_SHARED` caches the handle in Windows so it never leaks GDI handles).
+    // Falls back cleanly to `IDI_APPLICATION` if no resource is embedded (e.g. unit tests).
+    unsafe {
+        let hinstance: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
+        if let Ok(handle) = LoadImageW(
+            hinstance,
+            PCWSTR(1usize as *const u16),
+            IMAGE_ICON,
+            16,
+            16,
+            LR_DEFAULTCOLOR | LR_SHARED,
+        ) {
+            if !handle.is_invalid() {
+                return HICON(handle.0);
+            }
+        }
+        LoadIconW(HINSTANCE::default(), IDI_APPLICATION).unwrap_or_default()
+    }
+}
+
 fn build_tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -342,8 +364,7 @@ fn build_tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
         uID: TRAY_ICON_ID,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: WM_APP_TRAY,
-        // SAFETY: Loads the standard system application icon (`IDI_APPLICATION`).
-        hIcon: unsafe { LoadIconW(HINSTANCE::default(), IDI_APPLICATION) }.unwrap_or_default(),
+        hIcon: load_app_tray_icon(),
         ..Default::default()
     };
 

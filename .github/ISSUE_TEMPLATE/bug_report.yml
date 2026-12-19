@@ -1,0 +1,69 @@
+name: Bug Report
+description: Report a bug, crash, or unexpected tiling behavior in Tessera.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! Please fill in the fields below clearly so the issue can be reproduced and verified safely.
+        For security vulnerabilities, please use [GitHub Security Advisories](https://github.com/fjhwajda/tessera/security/advisories/new) instead of a public issue.
+
+  - type: input
+    id: version
+    attributes:
+      label: Tessera Version
+      description: Run `tessera --version` (or check the top of the system tray menu).
+      placeholder: "e.g. 0.1.4"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: windows_version
+    attributes:
+      label: Windows Version
+      options:
+        - Windows 11 (24H2 / 25H2+)
+        - Windows 11 (22H2 / 23H2)
+        - Windows 10 (22H2)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: monitors
+    attributes:
+      label: Monitor & DPI Setup
+      description: Number of monitors and Windows scaling percentages.
+      placeholder: "e.g. 2 monitors: 2560x1440 @ 100%, 1920x1080 @ 125%"
+    validations:
+      required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior and which application(s) were involved.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal step-by-step instructions to reproduce the issue.
+      placeholder: |
+        1. Open App A and App B on Workspace 1
+        2. Press Alt+R
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant `config.yaml` (optional)
+      description: Paste any non-default settings if relevant (do not include personal paths or secrets).
+      render: yaml
+    validations:
+      required: false
