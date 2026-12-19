@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::path::Path;
 
-use tessera_core::{HideMethod, MonitorId, Rect, WindowId, WindowInfo, WindowPlacement};
+use tessera_core::{HideMethod, MinSize, MonitorId, Rect, WindowId, WindowInfo, WindowPlacement};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -264,6 +264,9 @@ pub(crate) fn inspect_window(hwnd: HWND, self_elevated: bool) -> Option<WindowIn
     }
 }
 
+/// Tolerance in pixels before treating a window's post-layout size as a Windows minimum-size floor.
+const MIN_SIZE_TOLERANCE_PX: i32 = 4;
+
 /// Applies an entire workspace layout atomically in a single compositor frame using
 /// `BeginDeferWindowPos` / `DeferWindowPos` / `EndDeferWindowPos`, compensating for
 /// Windows 10/11 invisible DWM drop-shadow margins.
@@ -271,12 +274,17 @@ pub(crate) fn inspect_window(hwnd: HWND, self_elevated: bool) -> Option<WindowIn
 /// Responsive windows are positioned synchronously (no `SWP_ASYNCWINDOWPOS`) to eliminate
 /// multi-frame center-screen flashing; hung windows fall back to `SWP_ASYNCWINDOWPOS`
 /// (detected via `IsHungAppWindow`) so an unresponsive app can never freeze Tessera.
-pub(crate) fn apply_layout(placements: &[WindowPlacement]) {
+///
+/// Returns observed minimum sizes (`MinSize`) for any synchronous windows that Windows refused
+/// to shrink to their target slot (e.g., Office apps enforcing `WM_GETMINMAXINFO`), so the core
+/// engine can safely borrow spare space from flexible neighboring tiles without DLL injection.
+pub(crate) fn apply_layout(placements: &[WindowPlacement]) -> Vec<(WindowId, MinSize)> {
     if placements.is_empty() {
-        return;
+        return Vec::new();
     }
 
-    let mut prepared: Vec<(HWND, Rect, bool)> = Vec::with_capacity(placements.len());
+    let mut prepared: Vec<(HWND, WindowId, Rect, Rect, bool)> =
+        Vec::with_capacity(placements.len());
     for p in placements {
         let hwnd = hwnd_from_id(p.id);
         // SAFETY: Read-only window state checks on `hwnd`.
@@ -295,20 +303,21 @@ pub(crate) fn apply_layout(placements: &[WindowPlacement]) {
             hung
         };
         let adjusted = compensate_dwm_borders(hwnd, p.rect);
-        prepared.push((hwnd, adjusted, is_hung));
+        prepared.push((hwnd, p.id, p.rect, adjusted, is_hung));
     }
 
     if prepared.is_empty() {
-        return;
+        return Vec::new();
     }
 
     let base_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
 
     // SAFETY: Standard Win32 `BeginDeferWindowPos` -> `DeferWindowPos` -> `EndDeferWindowPos` batch.
     unsafe {
+        let mut applied_batch = false;
         if let Ok(mut hdwp) = BeginDeferWindowPos(prepared.len() as i32) {
             let mut batch_ok = true;
-            for &(hwnd, r, is_hung) in &prepared {
+            for &(hwnd, _, _, r, is_hung) in &prepared {
                 let flags = if is_hung {
                     base_flags | SWP_ASYNCWINDOWPOS
                 } else {
@@ -331,22 +340,55 @@ pub(crate) fn apply_layout(placements: &[WindowPlacement]) {
                 }
             }
             if batch_ok && EndDeferWindowPos(hdwp).is_ok() {
-                return;
+                applied_batch = true;
             }
         }
 
-        // Safe fallback if a single window closed mid-batch: position remaining windows individually.
-        for &(hwnd, r, is_hung) in &prepared {
-            if IsWindow(hwnd).as_bool() {
-                let flags = if is_hung {
-                    base_flags | SWP_ASYNCWINDOWPOS
-                } else {
-                    base_flags
-                };
-                let _ = SetWindowPos(hwnd, HWND::default(), r.x, r.y, r.width, r.height, flags);
+        if !applied_batch {
+            // Safe fallback if a single window closed mid-batch: position remaining windows individually.
+            for &(hwnd, _, _, r, is_hung) in &prepared {
+                if IsWindow(hwnd).as_bool() {
+                    let flags = if is_hung {
+                        base_flags | SWP_ASYNCWINDOWPOS
+                    } else {
+                        base_flags
+                    };
+                    let _ = SetWindowPos(hwnd, HWND::default(), r.x, r.y, r.width, r.height, flags);
+                }
             }
         }
     }
+
+    // Read-only post-layout check: detect windows that refused to shrink below their native
+    // Windows minimum size (`WM_GETMINMAXINFO`). Skip hung/async windows whose move is still pending.
+    let mut overflows = Vec::new();
+    for &(hwnd, id, target, _, is_hung) in &prepared {
+        if is_hung {
+            continue;
+        }
+        if let Some(actual) = get_window_visible_rect(hwnd) {
+            let min_w = if actual.width > target.width.saturating_add(MIN_SIZE_TOLERANCE_PX) {
+                actual.width
+            } else {
+                0
+            };
+            let min_h = if actual.height > target.height.saturating_add(MIN_SIZE_TOLERANCE_PX) {
+                actual.height
+            } else {
+                0
+            };
+            if min_w > 0 || min_h > 0 {
+                overflows.push((
+                    id,
+                    MinSize {
+                        width: min_w,
+                        height: min_h,
+                    },
+                ));
+            }
+        }
+    }
+    overflows
 }
 
 /// Compensates for Windows 10/11 invisible drop-shadow borders so visible window edges

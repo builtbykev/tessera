@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use crate::layout::{
-    compute_layout_weighted, find_neighbor, find_neighbor_rect, usable_area, LayoutParams,
-    MAX_MASTER_RATIO, MIN_MASTER_RATIO,
+    compute_layout_constrained, find_neighbor, find_neighbor_rect, usable_area, LayoutParams,
+    MinSize, MAX_MASTER_RATIO, MIN_MASTER_RATIO,
 };
 use crate::rules::{RuleAction, WindowRule};
 use crate::types::{
@@ -136,6 +136,7 @@ struct ManagedWindow {
     workspace_idx: usize,
     floating: bool,
     hidden: bool,
+    min_size: MinSize,
 }
 
 /// Core deterministic state machine for Tessera.
@@ -233,6 +234,11 @@ impl TesseraEngine {
         self.workspaces.get(ws_idx).map(|w| w.mode)
     }
 
+    /// Returns `true` if `id` is currently tracked by Tessera (tiled, floating, or hidden).
+    pub fn contains_window(&self, id: WindowId) -> bool {
+        self.windows.contains_key(&id)
+    }
+
     /// Returns all currently hidden window IDs (used to persist the crash-recovery journal).
     pub fn hidden_windows(&self) -> Vec<WindowId> {
         let mut ids: Vec<WindowId> = self
@@ -305,6 +311,7 @@ impl TesseraEngine {
                 workspace_idx: target_ws_idx,
                 floating: should_float,
                 hidden: !is_visible,
+                min_size: MinSize::default(),
             },
         );
 
@@ -439,6 +446,11 @@ impl TesseraEngine {
             self.active_monitor = primary_id;
         }
 
+        // Clear cached per-window minimum sizes because monitor resolution or DPI may have changed.
+        for managed in self.windows.values_mut() {
+            managed.min_size = MinSize::default();
+        }
+
         let mut cmds = Vec::new();
         if !self.paused {
             // Hide windows belonging to workspaces that are no longer visible on any monitor
@@ -557,6 +569,75 @@ impl TesseraEngine {
 
         let mut cmds = Vec::new();
         self.push_layout_for_monitor(smon, &mut cmds);
+        cmds
+    }
+
+    /// Records observed Windows minimum sizes (`WM_GETMINMAXINFO`) for tiled windows that refused
+    /// to shrink to their target slot and returns a single redistributed layout if any constraint
+    /// increased.
+    ///
+    /// Monotonic and idempotent: reporting the same or smaller minimum sizes again returns an empty
+    /// command vector so layout feedback can never loop.
+    pub fn report_window_min_sizes(
+        &mut self,
+        reported: &[(WindowId, MinSize)],
+    ) -> Vec<PlatformCommand> {
+        if self.paused || reported.is_empty() {
+            return Vec::new();
+        }
+
+        let mut dirty_monitors: Vec<MonitorId> = Vec::new();
+
+        for &(id, obs) in reported {
+            let Some((ws_idx, floating, hidden)) = self
+                .windows
+                .get(&id)
+                .map(|m| (m.workspace_idx, m.floating, m.hidden))
+            else {
+                continue;
+            };
+            if floating || hidden {
+                continue;
+            }
+            let Some(mon_id) = self.monitor_showing_workspace(ws_idx) else {
+                continue;
+            };
+            let Some(work_area) = self.monitor_rect(mon_id) else {
+                continue;
+            };
+            let usable = usable_area(work_area, self.config.outer_gap);
+            // Cap any single window's learned minimum to 75% of the usable axis so a misbehaving
+            // window can never claim the entire monitor and crush sibling windows.
+            let max_w = (usable.width * 3) / 4;
+            let max_h = (usable.height * 3) / 4;
+
+            let Some(managed) = self.windows.get_mut(&id) else {
+                continue;
+            };
+            let mut changed = false;
+            if obs.width > 0 {
+                let clamped_w = obs.width.min(max_w);
+                if clamped_w > managed.min_size.width {
+                    managed.min_size.width = clamped_w;
+                    changed = true;
+                }
+            }
+            if obs.height > 0 {
+                let clamped_h = obs.height.min(max_h);
+                if clamped_h > managed.min_size.height {
+                    managed.min_size.height = clamped_h;
+                    changed = true;
+                }
+            }
+            if changed && !dirty_monitors.contains(&mon_id) {
+                dirty_monitors.push(mon_id);
+            }
+        }
+
+        let mut cmds = Vec::new();
+        for mon_id in dirty_monitors {
+            self.push_layout_for_monitor(mon_id, &mut cmds);
+        }
         cmds
     }
 
@@ -1291,11 +1372,21 @@ impl TesseraEngine {
             return Vec::new();
         };
         let ws = &self.workspaces[ws_idx];
-        compute_layout_weighted(
+        let min_sizes: Vec<MinSize> = ws
+            .tiled
+            .iter()
+            .map(|id| {
+                self.windows
+                    .get(id)
+                    .map_or(MinSize::default(), |m| m.min_size)
+            })
+            .collect();
+        compute_layout_constrained(
             work_area,
             &ws.tiled,
             ws.layout_params(&self.config),
             &ws.stack_weights,
+            &min_sizes,
         )
     }
 
@@ -2224,5 +2315,79 @@ mod tests {
         let cmds = engine.on_window_move_size_end(WindowId(1), MonitorId(1), Some(moved_only));
         let after = extract_placements(&cmds);
         assert_eq!(after[0].rect, orig_master);
+    }
+
+    #[test]
+    fn usecase_min_size_redistribution_prevents_office_overlap_and_preserves_bottom_gap() {
+        // Simulates a compact VM monitor (1440x996 work area -> 980px usable height with 8px outer_gap)
+        // with Explorer (Master) + Edge + PowerPoint (min_h=360) + Word (min_h=360).
+        let work_area = Rect::new(0, 0, 1440, 996);
+        let mut engine = TesseraEngine::new(
+            vec![mon(
+                1,
+                work_area.x,
+                work_area.y,
+                work_area.width,
+                work_area.height,
+                true,
+            )],
+            &default_workspaces(),
+            EngineConfig::default(),
+        );
+        engine.add_window(&win(1, "explorer.exe", 1));
+        engine.add_window(&win(2, "msedge.exe", 1));
+        engine.add_window(&win(3, "POWERPNT.EXE", 1));
+        engine.add_window(&win(4, "WINWORD.EXE", 1));
+        assert!(engine.contains_window(WindowId(4)));
+        assert!(!engine.contains_window(WindowId(99)));
+
+        // Windows reports that PowerPoint & Word refused to shrink below 360px
+        let cmds = engine.report_window_min_sizes(&[
+            (
+                WindowId(3),
+                MinSize {
+                    width: 0,
+                    height: 360,
+                },
+            ),
+            (
+                WindowId(4),
+                MinSize {
+                    width: 0,
+                    height: 360,
+                },
+            ),
+        ]);
+        let ps = extract_placements(&cmds);
+        assert_eq!(ps.len(), 4);
+        let edge = ps[1].rect;
+        let ppt = ps[2].rect;
+        let word = ps[3].rect;
+
+        // PowerPoint & Word each receive their full 360px minimum height
+        assert_eq!(ppt.height, 360);
+        assert_eq!(word.height, 360);
+        // Edge safely donates spare height (980 - 16 inner_gaps - 720 = 244px)
+        assert_eq!(edge.height, 244);
+        // Exact inner gaps (zero overlap!) and exact outer_gap at the bottom above taskbar
+        assert_eq!(ppt.y - edge.bottom(), 8);
+        assert_eq!(word.y - ppt.bottom(), 8);
+        assert_eq!(word.bottom(), work_area.bottom() - 8);
+
+        // Idempotency / anti-loop guarantee: reporting the same minimums again emits nothing
+        let repeat = engine.report_window_min_sizes(&[(
+            WindowId(3),
+            MinSize {
+                width: 0,
+                height: 360,
+            },
+        )]);
+        assert_eq!(repeat, Vec::new());
+
+        // Changing monitor geometry clears cached min sizes cleanly
+        let mon_cmds = engine.update_monitors(vec![mon(1, 0, 0, 1920, 1040, true)]);
+        let after_mon = extract_placements(&mon_cmds);
+        // Equal stack split restored on the new monitor
+        assert!((after_mon[1].rect.height - after_mon[2].rect.height).abs() <= 1);
     }
 }

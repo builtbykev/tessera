@@ -29,13 +29,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindowTextW, LoadIconW,
     LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, HICON,
-    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MB_ICONINFORMATION, MB_OK, MF_CHECKED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, OBJID_WINDOW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY,
-    WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
+    MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    OBJID_WINDOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_NULL, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WNDCLASSW,
 };
 
 use crate::journal::RecoveryJournal;
@@ -398,7 +399,18 @@ impl RuntimeState {
     fn dispatch_platform_commands(&mut self, cmds: Vec<PlatformCommand>) {
         for cmd in cmds {
             match cmd {
-                PlatformCommand::ApplyLayout(placements) => window::apply_layout(&placements),
+                PlatformCommand::ApplyLayout(placements) => {
+                    let overflows = window::apply_layout(&placements);
+                    if !overflows.is_empty() {
+                        // Single non-recursive pass: safely redistribute spare space from flexible
+                        // neighbors when an app enforces a Windows minimum size.
+                        for cmd2 in self.engine.report_window_min_sizes(&overflows) {
+                            if let PlatformCommand::ApplyLayout(p2) = cmd2 {
+                                let _ = window::apply_layout(&p2);
+                            }
+                        }
+                    }
+                }
                 PlatformCommand::ShowWindow(id) => {
                     self.suppressed_hides.remove(&id);
                     window::show_window(id);
@@ -503,10 +515,15 @@ impl RuntimeState {
     fn handle_win_event(&mut self, event: u32, hwnd: HWND) {
         let id = window::id_from_hwnd(hwnd);
         match event {
-            EVENT_OBJECT_SHOW | EVENT_SYSTEM_MINIMIZEEND => {
-                if let Some(info) = window::inspect_window(hwnd, self.self_elevated) {
-                    let cmds = self.engine.add_window(&info);
-                    self.dispatch_platform_commands(cmds);
+            EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_MINIMIZEEND => {
+                if self.is_self_hide_suppressed(id) {
+                    return;
+                }
+                if !self.engine.contains_window(id) {
+                    if let Some(info) = window::inspect_window(hwnd, self.self_elevated) {
+                        let cmds = self.engine.add_window(&info);
+                        self.dispatch_platform_commands(cmds);
+                    }
                 }
             }
             EVENT_OBJECT_DESTROY => {
@@ -526,6 +543,15 @@ impl RuntimeState {
             EVENT_SYSTEM_FOREGROUND => {
                 // Ignore transient foreground bounce-back from a window currently being hidden.
                 if self.is_self_hide_suppressed(id) {
+                    return;
+                }
+                // Catch UWP/WinUI apps (e.g., Microsoft Store, Settings) that were still cloaked
+                // during `EVENT_OBJECT_SHOW` and first become visible on foreground activation.
+                if !self.engine.contains_window(id) {
+                    if let Some(info) = window::inspect_window(hwnd, self.self_elevated) {
+                        let cmds = self.engine.add_window(&info);
+                        self.dispatch_platform_commands(cmds);
+                    }
                     return;
                 }
                 let cmds = self.engine.on_window_focused(id);
@@ -616,6 +642,7 @@ pub(crate) fn run(
 
     // Register out-of-context WinEvent hooks (zero DLL injection, zero polling).
     let _hook_object = install_win_event_hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE)?;
+    let _hook_uncloak = install_win_event_hook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED)?;
     let _hook_system = install_win_event_hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND)?;
 
     let existing_windows = window::enumerate_manageable_windows(self_elevated);
@@ -699,13 +726,14 @@ unsafe extern "system" fn win_event_proc(
     if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.0.is_null() {
         return;
     }
-    // Filter strictly to the 7 events Tessera handles so unrelated system events
+    // Filter strictly to the 8 events Tessera handles so unrelated system events
     // (menus, scrolling, capture) never wake up our message loop.
     if !matches!(
         event,
         EVENT_OBJECT_DESTROY
             | EVENT_OBJECT_SHOW
             | EVENT_OBJECT_HIDE
+            | EVENT_OBJECT_UNCLOAKED
             | EVENT_SYSTEM_FOREGROUND
             | EVENT_SYSTEM_MOVESIZEEND
             | EVENT_SYSTEM_MINIMIZESTART
@@ -713,9 +741,12 @@ unsafe extern "system" fn win_event_proc(
     ) {
         return;
     }
-    // Handle new-window SHOW / MINIMIZEEND events immediately on our UI thread to minimize
-    // visible center-screen flashing before tiling; fall back to PostMessageW if re-entrant.
-    if matches!(event, EVENT_OBJECT_SHOW | EVENT_SYSTEM_MINIMIZEEND) {
+    // Handle new-window SHOW / UNCLOAKED / MINIMIZEEND events immediately on our UI thread to
+    // minimize visible center-screen flashing before tiling; fall back to PostMessageW if re-entrant.
+    if matches!(
+        event,
+        EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_MINIMIZEEND
+    ) {
         let handled = RUNTIME.with(|cell| {
             if let Ok(mut borrowed) = cell.try_borrow_mut() {
                 if let Some(rt) = borrowed.as_mut() {

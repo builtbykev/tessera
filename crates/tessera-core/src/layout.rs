@@ -4,6 +4,16 @@ use crate::types::{Direction, LayoutMode, Orientation, Rect, WindowId, WindowPla
 pub const MIN_MASTER_RATIO: f32 = 0.15;
 /// Maximum allowed ratio for the master area.
 pub const MAX_MASTER_RATIO: f32 = 0.85;
+/// Soft pixel floor preserved for unconstrained windows when redistributing space to
+/// windows that enforce a Windows `WM_GETMINMAXINFO` minimum size.
+const SOFT_MIN_FLEX_PX: i32 = 120;
+
+/// Observed minimum size `(width, height)` enforced by an application window (0 = unconstrained).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MinSize {
+    pub width: i32,
+    pub height: i32,
+}
 
 /// Parameters controlling how a workspace's tiled windows are arranged.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -55,6 +65,22 @@ pub fn compute_layout_weighted(
     params: LayoutParams,
     stack_weights: &[f32],
 ) -> Vec<WindowPlacement> {
+    compute_layout_constrained(work_area, windows, params, stack_weights, &[])
+}
+
+/// Computes deterministic, non-overlapping window rectangles with optional `stack_weights` and
+/// per-window minimum size hints (`min_sizes`, aligned 1:1 with `windows`).
+///
+/// When an app enforces a hard Windows minimum size (e.g., Office apps via `WM_GETMINMAXINFO`),
+/// Tessera safely borrows spare space from flexible neighboring tiles instead of overlapping
+/// windows or pushing the bottom tile into the taskbar.
+pub fn compute_layout_constrained(
+    work_area: Rect,
+    windows: &[WindowId],
+    params: LayoutParams,
+    stack_weights: &[f32],
+    min_sizes: &[MinSize],
+) -> Vec<WindowPlacement> {
     if windows.is_empty() || !work_area.is_valid() {
         return Vec::new();
     }
@@ -80,14 +106,18 @@ pub fn compute_layout_weighted(
         0.55
     };
 
+    let min_for = |idx: usize| -> MinSize { min_sizes.get(idx).copied().unwrap_or_default() };
+
     // If all windows belong to the master region, divide the full usable area among them.
     if master_count == n {
         let rects = match params.orientation {
             Orientation::MasterLeft | Orientation::MasterRight => {
-                split_vertical(usable, n, inner, &[])
+                let mins: Vec<i32> = (0..n).map(|i| min_for(i).height).collect();
+                split_vertical(usable, n, inner, &[], &mins)
             }
             Orientation::MasterTop | Orientation::MasterBottom => {
-                split_horizontal(usable, n, inner, &[])
+                let mins: Vec<i32> = (0..n).map(|i| min_for(i).width).collect();
+                split_horizontal(usable, n, inner, &[], &mins)
             }
         };
         return windows
@@ -99,17 +129,55 @@ pub fn compute_layout_weighted(
     }
 
     let stack_count = n - master_count;
-    let (master_area, stack_area) = split_master_stack(usable, ratio, inner, params.orientation);
-
-    let (master_rects, stack_rects) = match params.orientation {
+    let (master_min_primary, stack_min_primary) = match params.orientation {
         Orientation::MasterLeft | Orientation::MasterRight => (
-            split_vertical(master_area, master_count, inner, &[]),
-            split_vertical(stack_area, stack_count, inner, stack_weights),
+            (0..master_count)
+                .map(|i| min_for(i).width)
+                .max()
+                .unwrap_or(0),
+            (master_count..n)
+                .map(|i| min_for(i).width)
+                .max()
+                .unwrap_or(0),
         ),
         Orientation::MasterTop | Orientation::MasterBottom => (
-            split_horizontal(master_area, master_count, inner, &[]),
-            split_horizontal(stack_area, stack_count, inner, stack_weights),
+            (0..master_count)
+                .map(|i| min_for(i).height)
+                .max()
+                .unwrap_or(0),
+            (master_count..n)
+                .map(|i| min_for(i).height)
+                .max()
+                .unwrap_or(0),
         ),
+    };
+
+    let (master_area, stack_area) = split_master_stack(
+        usable,
+        ratio,
+        inner,
+        params.orientation,
+        master_min_primary,
+        stack_min_primary,
+    );
+
+    let (master_rects, stack_rects) = match params.orientation {
+        Orientation::MasterLeft | Orientation::MasterRight => {
+            let m_mins: Vec<i32> = (0..master_count).map(|i| min_for(i).height).collect();
+            let s_mins: Vec<i32> = (master_count..n).map(|i| min_for(i).height).collect();
+            (
+                split_vertical(master_area, master_count, inner, &[], &m_mins),
+                split_vertical(stack_area, stack_count, inner, stack_weights, &s_mins),
+            )
+        }
+        Orientation::MasterTop | Orientation::MasterBottom => {
+            let m_mins: Vec<i32> = (0..master_count).map(|i| min_for(i).width).collect();
+            let s_mins: Vec<i32> = (master_count..n).map(|i| min_for(i).width).collect();
+            (
+                split_horizontal(master_area, master_count, inner, &[], &m_mins),
+                split_horizontal(stack_area, stack_count, inner, stack_weights, &s_mins),
+            )
+        }
     };
 
     let mut out = Vec::with_capacity(n);
@@ -231,14 +299,50 @@ fn inset_rect(rect: Rect, gap: i32) -> Rect {
     }
 }
 
-fn split_master_stack(area: Rect, ratio: f32, gap: i32, orientation: Orientation) -> (Rect, Rect) {
+fn adjust_primary_split_for_mins(
+    avail: i32,
+    desired_master: i32,
+    master_min: i32,
+    stack_min: i32,
+) -> (i32, i32) {
+    let mut master = desired_master.clamp(1, avail - 1);
+    let floor = (avail / 2).clamp(1, SOFT_MIN_FLEX_PX);
+
+    if stack_min > 0 && (avail - master) < stack_min {
+        let min_master = master_min.max(floor).min(avail - 1);
+        let max_master = (avail - stack_min).max(min_master).min(avail - 1);
+        if master > max_master {
+            master = max_master;
+        }
+    } else if master_min > 0 && master < master_min {
+        let min_stack = stack_min.max(floor).min(avail - 1);
+        let max_master = (avail - min_stack).max(1).min(avail - 1);
+        master = master_min.min(max_master);
+    }
+
+    let stack = (avail - master).max(1);
+    (master, stack)
+}
+
+fn split_master_stack(
+    area: Rect,
+    ratio: f32,
+    gap: i32,
+    orientation: Orientation,
+    master_min_primary: i32,
+    stack_min_primary: i32,
+) -> (Rect, Rect) {
     match orientation {
         Orientation::MasterLeft | Orientation::MasterRight => {
             let eff_gap = gap.clamp(0, (area.width - 2).max(0));
             let avail = (area.width - eff_gap).max(2);
-            let master_w = ((avail as f32) * ratio).round() as i32;
-            let master_w = master_w.clamp(1, avail - 1);
-            let stack_w = (avail - master_w).max(1);
+            let desired_w = ((avail as f32) * ratio).round() as i32;
+            let (master_w, stack_w) = adjust_primary_split_for_mins(
+                avail,
+                desired_w,
+                master_min_primary,
+                stack_min_primary,
+            );
 
             if orientation == Orientation::MasterLeft {
                 let master = Rect::new(area.x, area.y, master_w, area.height);
@@ -263,9 +367,13 @@ fn split_master_stack(area: Rect, ratio: f32, gap: i32, orientation: Orientation
         Orientation::MasterTop | Orientation::MasterBottom => {
             let eff_gap = gap.clamp(0, (area.height - 2).max(0));
             let avail = (area.height - eff_gap).max(2);
-            let master_h = ((avail as f32) * ratio).round() as i32;
-            let master_h = master_h.clamp(1, avail - 1);
-            let stack_h = (avail - master_h).max(1);
+            let desired_h = ((avail as f32) * ratio).round() as i32;
+            let (master_h, stack_h) = adjust_primary_split_for_mins(
+                avail,
+                desired_h,
+                master_min_primary,
+                stack_min_primary,
+            );
 
             if orientation == Orientation::MasterTop {
                 let master = Rect::new(area.x, area.y, area.width, master_h);
@@ -290,32 +398,155 @@ fn split_master_stack(area: Rect, ratio: f32, gap: i32, orientation: Orientation
     }
 }
 
-fn split_vertical(area: Rect, count: usize, gap: i32, weights: &[f32]) -> Vec<Rect> {
+fn split_vertical(
+    area: Rect,
+    count: usize,
+    gap: i32,
+    weights: &[f32],
+    min_sizes: &[i32],
+) -> Vec<Rect> {
     if count == 0 {
         return Vec::new();
     }
     if count == 1 {
         return vec![area];
     }
-    let segments = split_axis_weighted(area.y, area.height, count, gap, weights);
+    let segments = split_axis_constrained(area.y, area.height, count, gap, weights, min_sizes);
     segments
         .into_iter()
         .map(|(y, height)| Rect::new(area.x, y, area.width, height))
         .collect()
 }
 
-fn split_horizontal(area: Rect, count: usize, gap: i32, weights: &[f32]) -> Vec<Rect> {
+fn split_horizontal(
+    area: Rect,
+    count: usize,
+    gap: i32,
+    weights: &[f32],
+    min_sizes: &[i32],
+) -> Vec<Rect> {
     if count == 0 {
         return Vec::new();
     }
     if count == 1 {
         return vec![area];
     }
-    let segments = split_axis_weighted(area.x, area.width, count, gap, weights);
+    let segments = split_axis_constrained(area.x, area.width, count, gap, weights, min_sizes);
     segments
         .into_iter()
         .map(|(x, width)| Rect::new(x, area.y, width, area.height))
         .collect()
+}
+
+/// Divides `[start, start + total)` into `count` segments separated by `gap`, respecting
+/// `weights` and redistributing spare space from flexible slots when any slot enforces a
+/// minimum size (`min_sizes`), with zero pixel drift.
+fn split_axis_constrained(
+    start: i32,
+    total: i32,
+    count: usize,
+    gap: i32,
+    weights: &[f32],
+    min_sizes: &[i32],
+) -> Vec<(i32, i32)> {
+    let has_min = min_sizes.iter().take(count).any(|&m| m > 0);
+    if !has_min {
+        return split_axis_weighted(start, total, count, gap, weights);
+    }
+
+    let count_i32 = i32::try_from(count).unwrap_or(i32::MAX);
+    let gaps_count = (count_i32 - 1).max(0);
+    let max_gap_total = (total - count_i32).max(0);
+    let eff_gap = if gaps_count > 0 {
+        gap.clamp(0, max_gap_total / gaps_count)
+    } else {
+        0
+    };
+    let avail = (total - eff_gap.saturating_mul(gaps_count)).max(count_i32);
+
+    let soft_floor = (avail / count_i32).clamp(1, SOFT_MIN_FLEX_PX);
+    let eff_mins: Vec<i32> = (0..count)
+        .map(|i| min_sizes.get(i).copied().unwrap_or(0).max(soft_floor))
+        .collect();
+
+    let sum_mins: i64 = eff_mins.iter().map(|&m| i64::from(m)).sum();
+    if sum_mins > i64::from(avail) {
+        // Total minimum demands exceed monitor space: distribute proportionally to demand
+        // so flexible windows keep a readable slice and constrained apps get maximum space.
+        let demand_weights: Vec<f32> = eff_mins.iter().map(|&m| m as f32).collect();
+        return split_axis_weighted(start, total, count, gap, &demand_weights);
+    }
+
+    let valid_weights = weights.len() == count
+        && weights.iter().all(|w| w.is_finite() && *w > 0.0)
+        && weights.iter().sum::<f32>() > 0.0;
+    let norm_weights: Vec<f32> = if valid_weights {
+        weights.to_vec()
+    } else {
+        vec![1.0; count]
+    };
+
+    // Water-filling redistribution: lock slots whose weighted share is below their minimum,
+    // then redistribute remaining space proportionally among flexible neighbors.
+    let mut locked: Vec<Option<i32>> = vec![None; count];
+    let mut sizes = vec![1i32; count];
+
+    for _ in 0..=count {
+        let locked_sum: i32 = locked.iter().flatten().copied().sum();
+        let rem_avail = (avail - locked_sum).max(0);
+        let unlocked_indices: Vec<usize> = (0..count).filter(|&i| locked[i].is_none()).collect();
+
+        if unlocked_indices.is_empty() {
+            for i in 0..count {
+                sizes[i] = locked[i].unwrap_or(1);
+            }
+            if let Some(last) = sizes.last_mut() {
+                *last = last.saturating_add(rem_avail);
+            }
+            break;
+        }
+
+        let rem_weight: f32 = unlocked_indices.iter().map(|&i| norm_weights[i]).sum();
+        let mut remaining = rem_avail;
+        let mut newly_locked = false;
+
+        for (pos, &idx) in unlocked_indices.iter().enumerate() {
+            let slots_left = (unlocked_indices.len() - 1 - pos) as i32;
+            let share = if slots_left == 0 {
+                remaining.max(1)
+            } else {
+                let ideal = ((rem_avail as f32) * (norm_weights[idx] / rem_weight)).round() as i32;
+                ideal.clamp(1, (remaining - slots_left).max(1))
+            };
+            sizes[idx] = share;
+            remaining = remaining.saturating_sub(share);
+        }
+
+        for &idx in &unlocked_indices {
+            if sizes[idx] < eff_mins[idx] {
+                locked[idx] = Some(eff_mins[idx]);
+                newly_locked = true;
+            }
+        }
+
+        if !newly_locked {
+            for (i, val) in locked.iter().enumerate() {
+                if let Some(v) = *val {
+                    sizes[i] = v;
+                }
+            }
+            break;
+        }
+    }
+
+    let mut out = Vec::with_capacity(count);
+    let mut cursor = start;
+    for size in sizes {
+        let s = size.max(1);
+        out.push((cursor, s));
+        cursor = cursor.saturating_add(s).saturating_add(eff_gap);
+    }
+    out
 }
 
 /// Divides `[start, start + total)` into `count` segments separated by `gap` proportionally
@@ -632,5 +863,47 @@ mod tests {
         // Bottom of Stack 2 aligns cleanly with the outer-gap bottom edge
         assert_eq!(s2.bottom(), SCREEN.bottom() - params.outer_gap);
         assert_eq!(s2.y - s1.bottom(), params.inner_gap);
+    }
+
+    #[test]
+    fn constrained_layout_borrows_from_flexible_neighbors_and_handles_impossible_mins() {
+        let params = LayoutParams::default();
+        let ids = [WindowId(1), WindowId(2), WindowId(3), WindowId(4)];
+        let small_screen = Rect::new(0, 0, 1280, 760);
+
+        // Extreme case: sum of requested mins (120 flex + 400 + 400 = 920) exceeds usable height (744).
+        // Must still stay strictly in bounds, non-overlapping, and keep flexible window readable.
+        let mins = [
+            MinSize::default(),
+            MinSize::default(),
+            MinSize {
+                width: 0,
+                height: 400,
+            },
+            MinSize {
+                width: 0,
+                height: 400,
+            },
+        ];
+        let out = compute_layout_constrained(small_screen, &ids, params, &[], &mins);
+        assert_no_overlaps_and_in_bounds(small_screen, &out);
+        assert!(out[1].rect.height >= 80);
+        assert!(out[2].rect.height > out[1].rect.height);
+        assert_eq!(
+            out[3].rect.bottom(),
+            small_screen.bottom() - params.outer_gap
+        );
+
+        // Primary-axis constraint: stack window requires 650px width on 1280px screen
+        let wide_mins = [
+            MinSize::default(),
+            MinSize {
+                width: 650,
+                height: 0,
+            },
+        ];
+        let out_wide = compute_layout_constrained(small_screen, &ids[..2], params, &[], &wide_mins);
+        assert_no_overlaps_and_in_bounds(small_screen, &out_wide);
+        assert!(out_wide[1].rect.width >= 650);
     }
 }

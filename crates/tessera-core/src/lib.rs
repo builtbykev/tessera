@@ -5,7 +5,7 @@ pub mod rules;
 pub mod state;
 pub mod types;
 
-pub use layout::{compute_layout, find_neighbor, LayoutParams};
+pub use layout::{compute_layout, find_neighbor, LayoutParams, MinSize};
 pub use rules::{glob_match, RuleAction, RuleMatch, WindowRule};
 pub use state::{EngineConfig, TesseraEngine};
 pub use types::{

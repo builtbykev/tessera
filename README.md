@@ -47,8 +47,8 @@ Most tiling window managers on Windows trade away security, stability, or effici
 - **90° Layout Rotation (`Alt+R`):** Cycle smoothly through `MasterLeft` → `MasterTop` → `MasterRight` → `MasterBottom`.
 - **Monocle Mode (`Alt+M`):** Give the active window the full usable workspace area and cycle through windows with `Alt+H/J/K/L`.
 - **Geometric Focus & Swapping (`Alt+H/J/K/L` & `Alt+Shift+H/J/K/L`):** Spatial neighbor resolution automatically moves focus or swaps windows intuitively across all 4 rotations.
-- **Fixed Gaps & Crisp Borders:** Configurable `inner_gap` and `outer_gap` in YAML, with accurate Windows 10/11 invisible drop-shadow compensation (`DWMWA_EXTENDED_FRAME_BOUNDS`).
-- **Floating Toggle (`Alt+Shift+F`):** Detach any window from tiling freely and snap it back whenever you want.
+- **Fixed Gaps & Smart Minimum-Size Balancing:** Configurable `inner_gap` and `outer_gap` in YAML with accurate Windows 10/11 drop-shadow compensation (`DWMWA_EXTENDED_FRAME_BOUNDS`). When apps like Microsoft Word or PowerPoint enforce a native Windows minimum height, Tessera **never uses unsafe DLL injection** to force-shrink them — instead, it safely borrows spare height/width from flexible neighboring tiles so gaps stay crisp and windows never overlap into the taskbar.
+- **UWP / WinUI & Floating Toggle (`Alt+Shift+F`):** Tiles modern Windows apps (such as Microsoft Store, Settings, and Calculator) automatically upon uncloaking, while letting you detach any window to Floating mode (`Alt+Shift+F`) whenever you want.
 
 ### Workspaces & Multi-Monitor
 - **Workspaces (`1`–`4` enabled by default, `5`–`9` pre-configured & commented out, up to 32 supported):**
