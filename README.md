@@ -7,7 +7,7 @@ A lightweight Master-Stack and Monocle tiling window manager for Windows 10/11, 
 [![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D6.svg)](#installation)
 [![Built with Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
 
-Declarative YAML config, no background server, no global keyboard hooks, and crash-safe window recovery.
+Declarative YAML config, no open ports, no global keyboard hooks, and crash-safe window recovery.
 
 ## Why Tessera?
 
