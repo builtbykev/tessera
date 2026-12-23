@@ -601,7 +601,7 @@ mod tests {
             .iter()
             .any(|kb| kb.raw_keys == "alt+-" && kb.command == Command::ResizeMaster(0.025)));
 
-        // Verify no active ctrl+alt bindings (conflicts with AltGr on CH/DE keyboards)
+        // Verify no active ctrl+alt bindings (Windows treats AltGr as Ctrl+Alt)
         assert!(
             !cfg.keybindings
                 .iter()

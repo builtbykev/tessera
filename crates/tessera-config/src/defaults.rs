@@ -54,8 +54,7 @@ keybindings:
   #   ctrl  (control)  - Control key
   #   shift            - Shift key
   #   win   (super/meta) - Windows key
-  # Note: Avoid "ctrl+alt+<key>" on European/Swiss keyboards because Windows treats AltGr as Ctrl+Alt
-  # (e.g. AltGr+2 types "@" on CH keyboards).
+  # Note: Avoid "ctrl+alt+<key>" because Windows treats AltGr as Ctrl+Alt, which can override AltGr characters (e.g. "@").
 
   # --- Focus navigation (geometric Vim-style HJKL; cycles windows in Monocle mode) ---
   - keys: "alt+h"                      # Focus the window to the left (or previous window in Monocle)

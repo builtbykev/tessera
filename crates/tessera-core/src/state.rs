@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
 use crate::layout::{
-    compute_layout_constrained, find_neighbor, find_neighbor_rect, partition_master_stack,
-    usable_area, LayoutParams, MinSize, MAX_MASTER_RATIO, MIN_MASTER_RATIO,
+    compute_layout_with_splits, find_neighbor, find_neighbor_rect, partition_master_stack,
+    usable_area, LayoutParams, MinSize, MAX_MASTER_RATIO, MAX_STACK_SPLIT_RATIO, MIN_MASTER_RATIO,
+    MIN_STACK_SPLIT_RATIO,
 };
 use crate::rules::{RuleAction, WindowRule};
 use crate::types::{
@@ -42,8 +43,6 @@ impl Default for EngineConfig {
 /// Minimum pixel delta required before treating a mouse drag as a deliberate resize
 /// (avoids reacting to 1-2 px DWM rounding jitter during normal titlebar drags).
 const MOUSE_RESIZE_THRESHOLD_PX: i32 = 3;
-/// Minimum weight share preserved for any individual stack window during mouse resize.
-const MIN_STACK_WEIGHT: f32 = 0.20;
 
 #[derive(Debug, Clone)]
 struct Workspace {
@@ -59,7 +58,9 @@ struct Workspace {
     /// `true` when `master_count` was temporarily bumped to 2 by dragging a stack window onto
     /// the top/bottom edge of the sole Master (resets cleanly if the workspace drops to `<= 2`).
     drag_split_master: bool,
-    stack_weights: Vec<f32>,
+    /// Independent split ratio `(0.15..=0.85)` for each internal node inside the dwindle stack
+    /// (length `stack_count.saturating_sub(1)`).
+    stack_splits: Vec<f32>,
 }
 
 impl Workspace {
@@ -77,7 +78,7 @@ impl Workspace {
                 .clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO),
             master_count: config.default_master_count.max(1),
             drag_split_master: false,
-            stack_weights: Vec::new(),
+            stack_splits: Vec::new(),
         }
     }
 
@@ -85,15 +86,16 @@ impl Workspace {
         let stack_len = partition_master_stack(self.master_count, self.tiled.len())
             .1
             .len();
-        self.stack_weights = vec![1.0; stack_len];
+        self.stack_splits = vec![0.5; stack_len.saturating_sub(1)];
     }
 
-    fn ensure_stack_weights(&mut self) {
+    fn ensure_stack_splits(&mut self) {
         let stack_len = partition_master_stack(self.master_count, self.tiled.len())
             .1
             .len();
-        if self.stack_weights.len() != stack_len {
-            self.stack_weights = vec![1.0; stack_len];
+        let needed = stack_len.saturating_sub(1);
+        if self.stack_splits.len() != needed {
+            self.stack_splits = vec![0.5; needed];
         }
     }
 
@@ -805,17 +807,49 @@ impl TesseraEngine {
         let has_stack = !stack_indices.is_empty();
 
         // 1. Primary-axis resize (Master <-> Stack divider)
+        // Only react when the *shared* Master/Stack border moved (e.g., Master's right edge or
+        // Stack's left edge in `MasterLeft`), so resizing a nested vertical dwindle split inside
+        // the stack (like `W3 | W4`) never accidentally moves Master!
         if has_stack {
-            let (old_primary, actual_primary, usable_primary, is_horizontal) = match orientation {
-                Orientation::MasterLeft | Orientation::MasterRight => {
-                    (old_rect.width, actual.width, usable.width, true)
-                }
-                Orientation::MasterTop | Orientation::MasterBottom => {
-                    (old_rect.height, actual.height, usable.height, false)
-                }
-            };
+            let (shared_edge_moved, old_primary, actual_primary, usable_primary, is_horizontal) =
+                match orientation {
+                    Orientation::MasterLeft => {
+                        let moved = if is_master {
+                            (actual.right() - old_rect.right()).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+                        } else {
+                            (actual.x - old_rect.x).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+                        };
+                        (moved, old_rect.width, actual.width, usable.width, true)
+                    }
+                    Orientation::MasterRight => {
+                        let moved = if is_master {
+                            (actual.x - old_rect.x).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+                        } else {
+                            (actual.right() - old_rect.right()).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+                        };
+                        (moved, old_rect.width, actual.width, usable.width, true)
+                    }
+                    Orientation::MasterTop => {
+                        let moved = if is_master {
+                            (actual.bottom() - old_rect.bottom()).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+                        } else {
+                            (actual.y - old_rect.y).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+                        };
+                        (moved, old_rect.height, actual.height, usable.height, false)
+                    }
+                    Orientation::MasterBottom => {
+                        let moved = if is_master {
+                            (actual.y - old_rect.y).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+                        } else {
+                            (actual.bottom() - old_rect.bottom()).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+                        };
+                        (moved, old_rect.height, actual.height, usable.height, false)
+                    }
+                };
 
-            if (actual_primary - old_primary).abs() >= MOUSE_RESIZE_THRESHOLD_PX {
+            if shared_edge_moved
+                && (actual_primary - old_primary).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+            {
                 did_resize = true;
                 // Clear stale cached `min_size` on the dragged axis across this workspace so a
                 // transient animation spike never locks out manual mouse resizing; if any window
@@ -837,19 +871,18 @@ impl TesseraEngine {
             }
         }
 
-        // 2. Secondary-axis resize (between adjacent Stack windows)
+        // 2. Secondary-axis resize (independent split nodes inside the dwindle stack)
         if let Some(stack_idx) = stack_pos {
-            let stack_count = stack_indices.len();
-            if stack_count >= 2
-                && self.apply_secondary_mouse_resize(
+            if stack_indices.len() >= 2
+                && self.apply_dwindle_stack_mouse_resize(
                     ws_idx,
                     orientation,
-                    usable,
                     inner,
+                    &old_placements,
+                    &stack_indices,
+                    stack_idx,
                     old_rect,
                     actual,
-                    stack_count,
-                    stack_idx,
                 )
             {
                 did_resize = true;
@@ -860,80 +893,112 @@ impl TesseraEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_secondary_mouse_resize(
+    fn apply_dwindle_stack_mouse_resize(
         &mut self,
         ws_idx: usize,
         orientation: Orientation,
-        usable: Rect,
         inner: i32,
+        old_placements: &[crate::types::WindowPlacement],
+        stack_indices: &[usize],
+        stack_idx: usize,
         old_rect: Rect,
         actual: Rect,
-        stack_count: usize,
-        stack_idx: usize,
     ) -> bool {
-        let (old_start, old_end, old_len, act_start, act_end, act_len, usable_sec) =
-            match orientation {
-                Orientation::MasterLeft | Orientation::MasterRight => (
-                    old_rect.y,
-                    old_rect.bottom(),
-                    old_rect.height,
-                    actual.y,
-                    actual.bottom(),
-                    actual.height,
-                    usable.height,
-                ),
-                Orientation::MasterTop | Orientation::MasterBottom => (
-                    old_rect.x,
-                    old_rect.right(),
-                    old_rect.width,
-                    actual.x,
-                    actual.right(),
-                    actual.width,
-                    usable.width,
-                ),
-            };
-
-        if (act_len - old_len).abs() < MOUSE_RESIZE_THRESHOLD_PX {
-            return false;
-        }
-
-        // Clear stale cached `min_size` on the secondary axis so manual Stack <-> Stack resizing
-        // is never blocked by an outdated spike; genuine Windows floors re-measure after layout.
-        let is_horizontal_sec = matches!(
+        let stack_count = stack_indices.len();
+        let first_top_bottom = matches!(
             orientation,
-            Orientation::MasterTop | Orientation::MasterBottom
+            Orientation::MasterLeft | Orientation::MasterRight
         );
-        self.clear_workspace_axis_min_sizes(ws_idx, is_horizontal_sec);
+        let container_span = |depth: usize| {
+            let (mut min_c, mut max_c) = (i32::MAX, i32::MIN);
+            let tb = if depth % 2 == 0 {
+                first_top_bottom
+            } else {
+                !first_top_bottom
+            };
+            for &w_idx in &stack_indices[depth..] {
+                if let Some(r) = old_placements.get(w_idx).map(|p| p.rect) {
+                    let (s, e) = if tb {
+                        (r.y, r.bottom())
+                    } else {
+                        (r.x, r.right())
+                    };
+                    min_c = min_c.min(s);
+                    max_c = max_c.max(e);
+                }
+            }
+            (max_c - min_c - inner).max(2)
+        };
 
-        let eff_gap = inner.clamp(
-            0,
-            (usable_sec - stack_count as i32).max(0) / ((stack_count - 1) as i32).max(1),
-        );
-        let avail_sec = (usable_sec - eff_gap.saturating_mul((stack_count - 1) as i32)).max(2);
-
-        let start_delta = old_start - act_start; // > 0 means grew toward previous slot
-        let end_delta = act_end - old_end; // > 0 means grew toward next slot
-
-        self.workspaces[ws_idx].ensure_stack_weights();
-        let weights = &mut self.workspaces[ws_idx].stack_weights;
-        let total_weight: f32 = weights.iter().sum();
-
-        if end_delta.abs() >= MOUSE_RESIZE_THRESHOLD_PX && stack_idx + 1 < stack_count {
-            let dw = (end_delta as f32 / avail_sec as f32) * total_weight;
-            let pair_sum = weights[stack_idx] + weights[stack_idx + 1];
-            let max_w = (pair_sum - MIN_STACK_WEIGHT).max(MIN_STACK_WEIGHT);
-            let next_a = (weights[stack_idx] + dw).clamp(MIN_STACK_WEIGHT, max_w);
-            weights[stack_idx] = next_a;
-            weights[stack_idx + 1] = (pair_sum - next_a).max(MIN_STACK_WEIGHT);
-        } else if start_delta.abs() >= MOUSE_RESIZE_THRESHOLD_PX && stack_idx > 0 {
-            let dw = (start_delta as f32 / avail_sec as f32) * total_weight;
-            let pair_sum = weights[stack_idx - 1] + weights[stack_idx];
-            let max_w = (pair_sum - MIN_STACK_WEIGHT).max(MIN_STACK_WEIGHT);
-            let next_cur = (weights[stack_idx] + dw).clamp(MIN_STACK_WEIGHT, max_w);
-            weights[stack_idx] = next_cur;
-            weights[stack_idx - 1] = (pair_sum - next_cur).max(MIN_STACK_WEIGHT);
+        let mut stack_did_resize = false;
+        // Trailing edge of stack[stack_idx] controls split node `stack_idx` (vs tail).
+        if stack_idx + 1 < stack_count {
+            let tb = if stack_idx % 2 == 0 {
+                first_top_bottom
+            } else {
+                !first_top_bottom
+            };
+            let (old_end, act_end, old_len, act_len) = if tb {
+                (
+                    old_rect.bottom(),
+                    actual.bottom(),
+                    old_rect.height,
+                    actual.height,
+                )
+            } else {
+                (
+                    old_rect.right(),
+                    actual.right(),
+                    old_rect.width,
+                    actual.width,
+                )
+            };
+            if (act_end - old_end).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+                && (act_len - old_len).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+            {
+                self.clear_workspace_axis_min_sizes(ws_idx, !tb);
+                let avail = container_span(stack_idx);
+                let ratio = (act_len as f32) / (avail as f32);
+                if ratio.is_finite() {
+                    self.workspaces[ws_idx].ensure_stack_splits();
+                    self.workspaces[ws_idx].stack_splits[stack_idx] =
+                        ratio.clamp(MIN_STACK_SPLIT_RATIO, MAX_STACK_SPLIT_RATIO);
+                    stack_did_resize = true;
+                }
+            }
         }
-        true
+
+        // Leading edge of stack[stack_idx] controls parent split node `stack_idx - 1`.
+        if stack_idx > 0 {
+            let parent = stack_idx - 1;
+            let tb = if parent % 2 == 0 {
+                first_top_bottom
+            } else {
+                !first_top_bottom
+            };
+            let (old_start, act_start, old_len, act_len) = if tb {
+                (old_rect.y, actual.y, old_rect.height, actual.height)
+            } else {
+                (old_rect.x, actual.x, old_rect.width, actual.width)
+            };
+            let start_delta = old_start - act_start; // > 0 means grew toward parent slot
+            if start_delta.abs() >= MOUSE_RESIZE_THRESHOLD_PX
+                && (act_len - old_len).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+            {
+                self.clear_workspace_axis_min_sizes(ws_idx, !tb);
+                let avail = container_span(parent);
+                self.workspaces[ws_idx].ensure_stack_splits();
+                let cur = self.workspaces[ws_idx].stack_splits[parent];
+                let next = cur - (start_delta as f32) / (avail as f32);
+                if next.is_finite() {
+                    self.workspaces[ws_idx].stack_splits[parent] =
+                        next.clamp(MIN_STACK_SPLIT_RATIO, MAX_STACK_SPLIT_RATIO);
+                    stack_did_resize = true;
+                }
+            }
+        }
+
+        stack_did_resize
     }
 
     /// Repositions a tiled window dropped by titlebar drag onto another tiled window:
@@ -1052,6 +1117,7 @@ impl TesseraEngine {
             }
             if count_changed {
                 ws.master_count = clamped_count;
+                ws.drag_split_master = false;
                 ws.reset_stack_weights();
             }
         }
@@ -1315,6 +1381,7 @@ impl TesseraEngine {
                 .saturating_sub(delta.unsigned_abs() as usize)
         };
         ws.master_count = next.clamp(1, 8);
+        ws.drag_split_master = false;
         ws.reset_stack_weights();
         let mut cmds = Vec::new();
         self.push_layout_for_monitor(mon_id, &mut cmds);
@@ -1629,11 +1696,11 @@ impl TesseraEngine {
                     .map_or(MinSize::default(), |m| m.min_size)
             })
             .collect();
-        compute_layout_constrained(
+        compute_layout_with_splits(
             work_area,
             &ws.tiled,
             ws.layout_params(&self.config),
-            &ws.stack_weights,
+            &ws.stack_splits,
             &min_sizes,
         )
     }
@@ -2803,5 +2870,66 @@ mod tests {
             engine.workspace_tiled_windows("1"),
             Some(&[WindowId(3), WindowId(2), WindowId(1)][..])
         );
+    }
+
+    #[test]
+    fn usecase_dwindle_nested_vertical_resize_never_shifts_outer_split() {
+        let mut engine = TesseraEngine::new(
+            vec![mon(1, 0, 0, 1920, 1040, true)],
+            &default_workspaces(),
+            EngineConfig::default(),
+        );
+        engine.add_window(&win(1, "master.exe", 1));
+        engine.add_window(&win(2, "s1.exe", 1));
+        engine.add_window(&win(3, "s2.exe", 1));
+        let init_cmds = engine.add_window(&win(4, "s3.exe", 1));
+        let init = extract_placements(&init_cmds);
+        let orig_s1 = init[1].rect;
+        let orig_s2 = init[2].rect;
+        let orig_s3 = init[3].rect;
+
+        // Drag S2's right edge 120px wider (nested vertical split W3 | W4 inside bottom-right)
+        let wider_s2 = Rect::new(orig_s2.x, orig_s2.y, orig_s2.width + 120, orig_s2.height);
+        let cmds = engine.on_window_move_size_end(WindowId(3), MonitorId(1), Some(wider_s2), None);
+        let after = extract_placements(&cmds);
+        assert!((after[2].rect.width - (orig_s2.width + 120)).abs() <= 2);
+        assert!((after[3].rect.width - (orig_s3.width - 120)).abs() <= 2);
+        // Outer split (S1 top half) MUST remain completely untouched!
+        assert_eq!(after[1].rect, orig_s1);
+    }
+
+    #[test]
+    fn usecase_explicit_master_count_clears_drag_split_auto_reset() {
+        let mut engine = TesseraEngine::new(
+            vec![mon(1, 0, 0, 1920, 1040, true)],
+            &default_workspaces(),
+            EngineConfig::default(),
+        );
+        engine.add_window(&win(1, "a.exe", 1));
+        engine.add_window(&win(2, "b.exe", 1));
+        let init_cmds = engine.add_window(&win(3, "c.exe", 1));
+        let init = extract_placements(&init_cmds);
+        let master = init[0].rect;
+        let s2 = init[2].rect;
+
+        // Drag W3 below Master -> sets drag_split_master = true, master_count = 2
+        let moved_s2 = Rect::new(master.x + 10, master.bottom() - 100, s2.width, s2.height);
+        let drop_pt = (master.x + master.width / 2, master.bottom() - 40);
+        let _ = engine.on_window_move_size_end(
+            WindowId(3),
+            MonitorId(1),
+            Some(moved_s2),
+            Some(drop_pt),
+        );
+
+        // User explicitly adjusts master_count (via ChangeMasterCount(0)) -> clears drag_split_master
+        let _ = engine.execute(Command::ChangeMasterCount(0));
+
+        // Closing W3 now preserves the user's explicit master_count == 2 (stacked left/right)
+        let close_cmds = engine.remove_window(WindowId(3));
+        let after = extract_placements(&close_cmds);
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].rect.x, after[1].rect.x);
+        assert!(after[1].rect.y > after[0].rect.y);
     }
 }

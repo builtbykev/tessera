@@ -105,6 +105,11 @@ pub(crate) fn effective_master_count(base_master_count: usize, total_windows: us
         .len()
 }
 
+/// Minimum allowed ratio for an individual internal split inside a dwindle stack.
+pub const MIN_STACK_SPLIT_RATIO: f32 = 0.15;
+/// Maximum allowed ratio for an individual internal split inside a dwindle stack.
+pub const MAX_STACK_SPLIT_RATIO: f32 = 0.85;
+
 /// Computes deterministic, non-overlapping window rectangles with optional `stack_weights` and
 /// per-window minimum size hints (`min_sizes`, aligned 1:1 with `windows`).
 ///
@@ -116,6 +121,33 @@ pub fn compute_layout_constrained(
     windows: &[WindowId],
     params: LayoutParams,
     stack_weights: &[f32],
+    min_sizes: &[MinSize],
+) -> Vec<WindowPlacement> {
+    let splits = weights_to_splits(stack_weights);
+    compute_layout_with_splits(work_area, windows, params, &splits, min_sizes)
+}
+
+/// Converts legacy pairwise `stack_weights` into independent per-split ratios in `[0.15, 0.85]`.
+fn weights_to_splits(weights: &[f32]) -> Vec<f32> {
+    if weights.len() < 2 || !weights.iter().all(|w| w.is_finite() && *w > 0.0) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(weights.len() - 1);
+    for pair in weights.windows(2) {
+        let sum = pair[0] + pair[1];
+        let ratio = if sum > 0.0 { pair[0] / sum } else { 0.5 };
+        out.push(ratio.clamp(MIN_STACK_SPLIT_RATIO, MAX_STACK_SPLIT_RATIO));
+    }
+    out
+}
+
+/// Computes layout using independent per-node `stack_splits` ratios (length `stack_count - 1`),
+/// so resizing a nested dwindle split (e.g. `W3 | W4`) never shifts an outer split (e.g. `W2`).
+pub(crate) fn compute_layout_with_splits(
+    work_area: Rect,
+    windows: &[WindowId],
+    params: LayoutParams,
+    stack_splits: &[f32],
     min_sizes: &[MinSize],
 ) -> Vec<WindowPlacement> {
     if windows.is_empty() || !work_area.is_valid() {
@@ -196,7 +228,7 @@ pub fn compute_layout_constrained(
         stack_area,
         inner,
         split_top_bottom,
-        stack_weights,
+        stack_splits,
         &stack_min_vec,
         &mut stack_rects,
     );
@@ -466,11 +498,13 @@ fn subtree_min_size(min_sizes: &[MinSize], gap: i32, split_top_bottom: bool) -> 
 /// - 2 stack windows: horizontal split (top/bottom in `MasterLeft`/`MasterRight`, side-by-side when rotated)
 /// - 3+ stack windows: keeps the first slot at the top/left and dwindles the remaining area
 ///   alternating vertical -> horizontal -> vertical so tiles never collapse into thin strips.
+///
+/// Each internal node consumes its own independent ratio from `splits` (default `0.5`).
 fn split_dwindle_stack(
     area: Rect,
     gap: i32,
     split_top_bottom: bool,
-    weights: &[f32],
+    splits: &[f32],
     min_sizes: &[MinSize],
     out: &mut Vec<Rect>,
 ) {
@@ -479,21 +513,14 @@ fn split_dwindle_stack(
         [_only] => out.push(area),
         [first_min, rest_mins @ ..] => {
             let tail_min = subtree_min_size(rest_mins, gap, !split_top_bottom);
-            let pair_weights: [f32; 2] =
-                if weights.len() == 2 && weights.iter().all(|w| w.is_finite() && *w > 0.0) {
-                    [weights[0], weights[1]]
-                } else if weights.len() > 2
-                    && weights[0].is_finite()
-                    && weights[0] > 0.0
-                    && weights[1].is_finite()
-                    && weights[1] > 0.0
-                {
-                    // Preserve ratio control on the leading split while keeping subsequent
-                    // dwindle splits balanced at 50/50 unless explicitly customized.
-                    [weights[0], weights[1]]
-                } else {
-                    [1.0, 1.0]
-                };
+            let ratio = splits
+                .first()
+                .copied()
+                .filter(|r| r.is_finite())
+                .map_or(0.5, |r| {
+                    r.clamp(MIN_STACK_SPLIT_RATIO, MAX_STACK_SPLIT_RATIO)
+                });
+            let pair_weights: [f32; 2] = [ratio, 1.0 - ratio];
 
             let pair_rects = if split_top_bottom {
                 split_vertical(
@@ -514,16 +541,12 @@ fn split_dwindle_stack(
             };
 
             out.push(pair_rects[0]);
-            let next_weights = if weights.len() > 2 {
-                &weights[1..]
-            } else {
-                &[]
-            };
+            let next_splits = if splits.len() > 1 { &splits[1..] } else { &[] };
             split_dwindle_stack(
                 pair_rects[1],
                 gap,
                 !split_top_bottom,
-                next_weights,
+                next_splits,
                 rest_mins,
                 out,
             );

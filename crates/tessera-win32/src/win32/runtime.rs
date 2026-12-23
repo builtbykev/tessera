@@ -691,7 +691,13 @@ impl RuntimeState {
                         self.dispatch_platform_commands(cmds);
                         if self.engine.contains_window(id) {
                             self.track_settling(id);
+                        } else {
+                            // Ignored window (e.g. Taskmgr.exe rule) now has focus -> clear border.
+                            self.clear_focus_border();
                         }
+                    } else {
+                        // Elevated/unmanaged window now has focus -> clear border on previous tile.
+                        self.clear_focus_border();
                     }
                     return;
                 }
