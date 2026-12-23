@@ -6,9 +6,9 @@ Thank you for your interest in **Tessera**!
 
 To guarantee strict security auditing, minimal `unsafe` code, and zero bloat:
 
-- **Issues (Bugs & Feature Ideas) are very welcome!** Use our structured [Bug Report](https://github.com/fjhwajda/tessera/issues/new?template=bug_report.yml) or [Feature Idea](https://github.com/fjhwajda/tessera/issues/new?template=feature_idea.yml) forms.
-- **External Pull Requests are not accepted.** All code changes, reviews, and commits are written, verified, and committed directly by the project maintainer (`@fjhwajda`). If you have a great idea or bug reproduction, please open an issue rather than a PR so your effort isn't wasted.
-- **Security vulnerabilities** must be reported privately via [GitHub Security Advisories](https://github.com/fjhwajda/tessera/security/advisories/new) (see [SECURITY.md](SECURITY.md)).
+- **Issues (Bugs & Feature Ideas) are very welcome!** Use our structured [Bug Report](https://github.com/builtbykev/tessera/issues/new?template=bug_report.yml) or [Feature Idea](https://github.com/builtbykev/tessera/issues/new?template=feature_idea.yml) forms.
+- **External Pull Requests are not accepted.** All code changes, reviews, and commits are written, verified, and committed directly by the project maintainer (`@builtbykev`). If you have a great idea or bug reproduction, please open an issue rather than a PR so your effort isn't wasted.
+- **Security vulnerabilities** must be reported privately via [GitHub Security Advisories](https://github.com/builtbykev/tessera/security/advisories/new) (see [SECURITY.md](SECURITY.md)).
 
 ---
 

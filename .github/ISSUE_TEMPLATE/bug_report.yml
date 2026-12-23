@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Thank you for reporting a bug! Please fill in the fields below clearly so the issue can be reproduced and verified safely.
-        For security vulnerabilities, please use [GitHub Security Advisories](https://github.com/fjhwajda/tessera/security/advisories/new) instead of a public issue.
+        For security vulnerabilities, please use [GitHub Security Advisories](https://github.com/builtbykev/tessera/security/advisories/new) instead of a public issue.
 
   - type: input
     id: version

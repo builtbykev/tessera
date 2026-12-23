@@ -2,7 +2,7 @@
 
 A lightweight Master-Stack and Monocle tiling window manager for Windows 10/11, written in Rust.
 
-[![CI](https://github.com/fjhwajda/tessera/actions/workflows/ci.yml/badge.svg)](https://github.com/fjhwajda/tessera/actions/workflows/ci.yml)
+[![CI](https://github.com/builtbykev/tessera/actions/workflows/ci.yml/badge.svg)](https://github.com/builtbykev/tessera/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D6.svg)](#installation)
 [![Built with Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
@@ -27,7 +27,7 @@ Most Windows tiling managers trade simplicity or security for extra features. Te
 
 No installer or runtime dependencies required (statically linked):
 
-1. Download `tessera.exe` from [Releases](https://github.com/fjhwajda/tessera/releases). You can verify the file against `SHA256SUMS.txt`.
+1. Download `tessera.exe` from [Releases](https://github.com/builtbykev/tessera/releases). You can verify the file against `SHA256SUMS.txt`.
 2. Double-click `tessera.exe`. It runs in the background with no console window and writes a default config to:
    ```text
    %USERPROFILE%\.tessera\config.yaml
@@ -51,7 +51,8 @@ Tip: Disabling **Animation effects** in Windows Settings (*Accessibility → Vis
 ## Features
 
 **Layout**
-- Master-Stack with live ratio resizing via keyboard (`Alt+-` / `Alt+=`) or by dragging window borders with the mouse (Master/Stack and Stack/Stack in all 4 rotations).
+- Master-Stack with a **dwindle stack**: windows 1–5 keep Master full height while dwindling the stack (`4`/`5` split cleanly on the right); from window 6 onward Master splits horizontally and dwindles downward without moving existing windows. Resize via keyboard (`Alt+.` / `Alt+-`) or mouse border dragging, and drag a window by its titlebar onto another window to swap — or onto the top/bottom edge of Master to split Master horizontally.
+- **Focused window border (Windows 11):** highlights the active window via native `DWMWA_BORDER_COLOR` (`#F97316` by default; customizable or comment out `focused_border_color` in `config.yaml` to disable). Zero overlays, zero injection, ignored silently on Windows 10.
 - 90° rotation (`Alt+R`): `MasterLeft` -> `MasterTop` -> `MasterRight` -> `MasterBottom`.
 - Monocle mode (`Alt+M`): active window fills the workspace; cycle with `Alt+H/J/K/L`.
 - Geometric focus and swap (`Alt+H/J/K/L`, `Alt+Shift+H/J/K/L`) based on actual window positions.
@@ -88,7 +89,7 @@ Defaults live in `%USERPROFILE%\.tessera\config.yaml` (tray icon -> **Open Confi
 | `Alt + Enter` | `swap_with_master` | Swap focused window with Master |
 | `Alt + R` | `rotate_layout` | Rotate layout 90° clockwise |
 | `Alt + M` | `toggle_monocle` | Toggle Monocle mode |
-| `Alt + -` / `Alt + =` | `shrink_master` / `grow_master` | Resize Master by `resize_step` (default 5%) |
+| `Alt + .` / `Alt + -` | `shrink_master` / `grow_master` | Resize Master by `resize_step` (default 2.5%) |
 | `Alt + Shift + F` | `toggle_floating` | Toggle floating for focused window |
 
 ### Workspaces
@@ -99,7 +100,7 @@ Workspaces `1`-`4` are enabled so `Alt+5..9` stay free for other apps. Uncomment
 | :--- | :--- | :--- |
 | `Alt + 1..4` | `focus_workspace` | Switch active monitor to workspace `1`-`4` |
 | `Alt + Shift + 1..4` | `move_to_workspace_and_follow` | Move window and switch to workspace |
-| `Ctrl + Alt + 1..4` | `move_to_workspace` | Move window without following |
+| `Ctrl + Win + 1..4` | `move_to_workspace` | Move window without following (avoids `AltGr` / `@` conflict) |
 
 ### Lifecycle
 
@@ -137,8 +138,9 @@ general:
   outer_gap: 8
   master_ratio: 0.55
   master_count: 1
-  resize_step: 0.05
+  resize_step: 0.025
   hide_method: hide        # "hide" or "minimize"
+  focused_border_color: "#F97316"  # Comment out to disable (Windows 11)
   show_tray_icon: true
 
 workspaces:
@@ -168,9 +170,9 @@ Unknown fields are rejected (`deny_unknown_fields`).
 
 ## Issues & Scope
 
-- **Bugs:** [Bug Report](https://github.com/fjhwajda/tessera/issues/new?template=bug_report.yml)
-- **Ideas:** [Feature Idea](https://github.com/fjhwajda/tessera/issues/new?template=feature_idea.yml) (see [CONTRIBUTING.md](CONTRIBUTING.md) first; global keyboard hooks, admin requirements, network ports, shell execution, and UI extras are out of scope)
-- **Security:** Report privately via [GitHub Security Advisories](https://github.com/fjhwajda/tessera/security/advisories/new) ([SECURITY.md](SECURITY.md))
+- **Bugs:** [Bug Report](https://github.com/builtbykev/tessera/issues/new?template=bug_report.yml)
+- **Ideas:** [Feature Idea](https://github.com/builtbykev/tessera/issues/new?template=feature_idea.yml) (see [CONTRIBUTING.md](CONTRIBUTING.md) first; global keyboard hooks, admin requirements, network ports, shell execution, and UI extras are out of scope)
+- **Security:** Report privately via [GitHub Security Advisories](https://github.com/builtbykev/tessera/security/advisories/new) ([SECURITY.md](SECURITY.md))
 
 ## Building from Source
 

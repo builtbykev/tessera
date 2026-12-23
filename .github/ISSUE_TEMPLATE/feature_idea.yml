@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Tessera is strictly **security-first, offline, and minimalist**.
-        Not all ideas will be accepted — ideas that introduce bloat, global keyboard hooks, network ports, or command execution are out of scope. Please read [CONTRIBUTING.md](https://github.com/fjhwajda/tessera/blob/main/CONTRIBUTING.md) first.
+        Not all ideas will be accepted — ideas that introduce bloat, global keyboard hooks, network ports, or command execution are out of scope. Please read [CONTRIBUTING.md](https://github.com/builtbykev/tessera/blob/main/CONTRIBUTING.md) first.
 
   - type: textarea
     id: problem

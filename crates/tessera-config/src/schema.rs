@@ -71,6 +71,8 @@ struct RawGeneral {
     resize_step: f32,
     #[serde(default)]
     hide_method: RawHideMethod,
+    #[serde(default)]
+    focused_border_color: Option<String>,
     #[serde(default = "default_true")]
     show_tray_icon: bool,
 }
@@ -84,6 +86,7 @@ impl Default for RawGeneral {
             master_count: default_master_count(),
             resize_step: default_resize_step(),
             hide_method: RawHideMethod::Hide,
+            focused_border_color: None,
             show_tray_icon: true,
         }
     }
@@ -99,7 +102,7 @@ const fn default_master_count() -> usize {
     1
 }
 const fn default_resize_step() -> f32 {
-    0.05
+    0.025
 }
 const fn default_true() -> bool {
     true
@@ -252,6 +255,9 @@ impl TesseraConfig {
             RawHideMethod::Minimize => HideMethod::Minimize,
         };
 
+        let focused_border_color =
+            parse_optional_hex_color(raw.general.focused_border_color.as_deref())?;
+
         Ok(Self {
             engine: EngineConfig {
                 inner_gap: raw.general.inner_gap,
@@ -260,6 +266,7 @@ impl TesseraConfig {
                 default_master_count: raw.general.master_count,
                 resize_step: raw.general.resize_step,
                 hide_method,
+                focused_border_color,
                 rules,
             },
             workspaces,
@@ -267,6 +274,28 @@ impl TesseraConfig {
             show_tray_icon: raw.general.show_tray_icon,
         })
     }
+}
+
+fn parse_optional_hex_color(raw: Option<&str>) -> Result<Option<[u8; 3]>, ConfigError> {
+    let Some(s) = raw.map(str::trim) else {
+        return Ok(None);
+    };
+    if s.is_empty() || s.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ConfigError::Validation(format!(
+            "general.focused_border_color must be a \"#RRGGBB\" hex color or empty (got `{s}`)"
+        )));
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16)
+        .map_err(|_| ConfigError::Validation("invalid red hex component".into()))?;
+    let g = u8::from_str_radix(&hex[2..4], 16)
+        .map_err(|_| ConfigError::Validation("invalid green hex component".into()))?;
+    let b = u8::from_str_radix(&hex[4..6], 16)
+        .map_err(|_| ConfigError::Validation("invalid blue hex component".into()))?;
+    Ok(Some([r, g, b]))
 }
 
 fn validate_general(g: &RawGeneral) -> Result<(), ConfigError> {
@@ -560,7 +589,27 @@ mod tests {
             .iter()
             .any(|kb| kb.raw_keys == "alt+shift+f" && kb.command == Command::ToggleFloating));
 
-        // Verify move with follow (alt+shift+1) and without follow (ctrl+alt+1)
+        // Verify default resize step (0.025), Rust-Orange border, and resize bindings
+        assert_eq!(cfg.engine.focused_border_color, Some([0xF9, 0x73, 0x16]));
+        assert!((cfg.engine.resize_step - 0.025).abs() < f32::EPSILON);
+        assert!(cfg
+            .keybindings
+            .iter()
+            .any(|kb| kb.raw_keys == "alt+." && kb.command == Command::ResizeMaster(-0.025)));
+        assert!(cfg
+            .keybindings
+            .iter()
+            .any(|kb| kb.raw_keys == "alt+-" && kb.command == Command::ResizeMaster(0.025)));
+
+        // Verify no active ctrl+alt bindings (conflicts with AltGr on CH/DE keyboards)
+        assert!(
+            !cfg.keybindings
+                .iter()
+                .any(|kb| kb.hotkey.modifiers.ctrl && kb.hotkey.modifiers.alt),
+            "default config must not use ctrl+alt (conflicts with AltGr)"
+        );
+
+        // Verify move with follow (alt+shift+1) and without follow (ctrl+win+1)
         assert!(cfg.keybindings.iter().any(|kb| {
             kb.raw_keys == "alt+shift+1"
                 && kb.command
@@ -570,7 +619,7 @@ mod tests {
                     }
         }));
         assert!(cfg.keybindings.iter().any(|kb| {
-            kb.raw_keys == "ctrl+alt+1"
+            kb.raw_keys == "ctrl+win+1"
                 && kb.command
                     == Command::MoveToWorkspace {
                         workspace: "1".into(),
@@ -766,11 +815,11 @@ rules:
                     || trimmed.starts_with("# - keys: \"alt+shift+7")
                     || trimmed.starts_with("# - keys: \"alt+shift+8")
                     || trimmed.starts_with("# - keys: \"alt+shift+9")
-                    || trimmed.starts_with("# - keys: \"ctrl+alt+5")
-                    || trimmed.starts_with("# - keys: \"ctrl+alt+6")
-                    || trimmed.starts_with("# - keys: \"ctrl+alt+7")
-                    || trimmed.starts_with("# - keys: \"ctrl+alt+8")
-                    || trimmed.starts_with("# - keys: \"ctrl+alt+9")
+                    || trimmed.starts_with("# - keys: \"ctrl+win+5")
+                    || trimmed.starts_with("# - keys: \"ctrl+win+6")
+                    || trimmed.starts_with("# - keys: \"ctrl+win+7")
+                    || trimmed.starts_with("# - keys: \"ctrl+win+8")
+                    || trimmed.starts_with("# - keys: \"ctrl+win+9")
                     || trimmed.starts_with("#   command: focus_workspace")
                     || trimmed.starts_with("#   command: move_to_workspace")
                     || trimmed.starts_with("#   arg: \"")
@@ -804,7 +853,7 @@ rules:
                         }
             }));
             assert!(cfg.keybindings.iter().any(|kb| {
-                kb.raw_keys == "ctrl+alt+9"
+                kb.raw_keys == "ctrl+win+9"
                     && kb.command
                         == Command::MoveToWorkspace {
                             workspace: "9".into(),
@@ -812,5 +861,24 @@ rules:
                         }
             }));
         }
+    }
+
+    #[test]
+    fn validates_and_disables_focused_border_color() {
+        let disabled = "version: 1\nworkspaces:\n  - name: \"1\"\n";
+        let cfg = TesseraConfig::parse_yaml(disabled);
+        assert!(cfg.is_ok());
+        assert_eq!(cfg.ok().and_then(|c| c.engine.focused_border_color), None);
+
+        let custom = "version: 1\ngeneral:\n  focused_border_color: \"#38BDF8\"\nworkspaces:\n  - name: \"1\"\n";
+        let cfg2 = TesseraConfig::parse_yaml(custom);
+        assert_eq!(
+            cfg2.ok().and_then(|c| c.engine.focused_border_color),
+            Some([0x38, 0xBD, 0xF8])
+        );
+
+        let invalid =
+            "version: 1\ngeneral:\n  focused_border_color: \"orange\"\nworkspaces:\n  - name: \"1\"\n";
+        assert!(TesseraConfig::parse_yaml(invalid).is_err());
     }
 }

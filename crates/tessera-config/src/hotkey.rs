@@ -222,6 +222,20 @@ mod tests {
         );
         assert_eq!(parse_hotkey("alt+-").map(|h| h.key), Ok(VirtualKey(0xBD)));
         assert_eq!(parse_hotkey("alt+=").map(|h| h.key), Ok(VirtualKey(0xBB)));
+        assert_eq!(parse_hotkey("alt+.").map(|h| h.key), Ok(VirtualKey(0xBE)));
+        assert_eq!(parse_hotkey("alt+-").map(|h| h.key), Ok(VirtualKey(0xBD)));
+        assert_eq!(
+            parse_hotkey("ctrl+win+2").ok(),
+            Some(HotkeySpec {
+                modifiers: Modifiers {
+                    alt: false,
+                    ctrl: true,
+                    shift: false,
+                    win: true,
+                },
+                key: VirtualKey(u32::from(b'2')),
+            })
+        );
         assert_eq!(parse_hotkey("alt++").map(|h| h.key), Ok(VirtualKey(0xBB)));
     }
 

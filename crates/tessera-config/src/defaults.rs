@@ -2,7 +2,7 @@
 ///
 /// Notice that `alt+q` (`close_window`) is commented out (disabled by default)
 /// and that no shell command execution exists anywhere in the schema.
-pub const DEFAULT_CONFIG_YAML: &str = r##"# Tessera Configuration (https://github.com/fjhwajda/tessera)
+pub const DEFAULT_CONFIG_YAML: &str = r##"# Tessera Configuration (https://github.com/builtbykev/tessera)
 # Strictly declarative: unknown fields are rejected and no external commands can be executed.
 version: 1
 
@@ -15,9 +15,12 @@ general:
   # Default number of master windows (1 - 8)
   master_count: 1
   # Ratio step when resizing master (0.01 - 0.40)
-  resize_step: 0.05
+  resize_step: 0.025
   # How inactive workspace windows are hidden: "hide" (clean taskbar) or "minimize" (ultra-safe)
   hide_method: hide
+  # Colored border around the focused window (Windows 11 native DWMWA_BORDER_COLOR, hex "#RRGGBB").
+  # Change to any hex color, or comment out this line to disable. Ignored silently on Windows 10.
+  focused_border_color: "#F97316"
   # Show lightweight system tray icon (Reload / Pause / Restore All / Quit)
   show_tray_icon: true
 
@@ -46,6 +49,14 @@ rules:
     action: float
 
 keybindings:
+  # Supported modifiers (combine with "+", case-insensitive):
+  #   alt              - Alt key
+  #   ctrl  (control)  - Control key
+  #   shift            - Shift key
+  #   win   (super/meta) - Windows key
+  # Note: Avoid "ctrl+alt+<key>" on European/Swiss keyboards because Windows treats AltGr as Ctrl+Alt
+  # (e.g. AltGr+2 types "@" on CH keyboards).
+
   # --- Focus navigation (geometric Vim-style HJKL; cycles windows in Monocle mode) ---
   - keys: "alt+h"                      # Focus the window to the left (or previous window in Monocle)
     command: focus_left
@@ -73,9 +84,9 @@ keybindings:
     command: rotate_layout
   - keys: "alt+m"                      # Toggle Monocle mode (focused window fills workspace; Alt+H/J/K/L cycle windows)
     command: toggle_monocle
-  - keys: "alt+-"                      # Shrink the Master area width/height by resize_step
+  - keys: "alt+."                      # Shrink the Master area width/height by resize_step
     command: shrink_master
-  - keys: "alt+="                      # Grow the Master area width/height by resize_step
+  - keys: "alt+-"                      # Grow the Master area width/height by resize_step
     command: grow_master
   - keys: "alt+shift+f"                # Toggle Floating mode for the focused window (detach from / reattach to tiling)
     command: toggle_floating
@@ -138,32 +149,32 @@ keybindings:
   #   command: move_to_workspace_and_follow
   #   arg: "9"
 
-  # --- Move focused window to workspace WITHOUT following (Ctrl + Alt + 1..4; uncomment 5..9 if enabled) ---
-  - keys: "ctrl+alt+1"                 # Send focused window to Workspace 1 while staying on current workspace
+  # --- Move focused window to workspace WITHOUT following (Ctrl + Win + 1..4; avoids AltGr / @) ---
+  - keys: "ctrl+win+1"                 # Send focused window to Workspace 1 while staying on current workspace
     command: move_to_workspace
     arg: "1"
-  - keys: "ctrl+alt+2"                 # Send focused window to Workspace 2 while staying on current workspace
+  - keys: "ctrl+win+2"                 # Send focused window to Workspace 2 while staying on current workspace
     command: move_to_workspace
     arg: "2"
-  - keys: "ctrl+alt+3"                 # Send focused window to Workspace 3 while staying on current workspace
+  - keys: "ctrl+win+3"                 # Send focused window to Workspace 3 while staying on current workspace
     command: move_to_workspace
     arg: "3"
-  - keys: "ctrl+alt+4"                 # Send focused window to Workspace 4 while staying on current workspace
+  - keys: "ctrl+win+4"                 # Send focused window to Workspace 4 while staying on current workspace
     command: move_to_workspace
     arg: "4"
-  # - keys: "ctrl+alt+5"               # Send focused window to Workspace 5 while staying on current workspace
+  # - keys: "ctrl+win+5"               # Send focused window to Workspace 5 while staying on current workspace
   #   command: move_to_workspace
   #   arg: "5"
-  # - keys: "ctrl+alt+6"               # Send focused window to Workspace 6 while staying on current workspace
+  # - keys: "ctrl+win+6"               # Send focused window to Workspace 6 while staying on current workspace
   #   command: move_to_workspace
   #   arg: "6"
-  # - keys: "ctrl+alt+7"               # Send focused window to Workspace 7 while staying on current workspace
+  # - keys: "ctrl+win+7"               # Send focused window to Workspace 7 while staying on current workspace
   #   command: move_to_workspace
   #   arg: "7"
-  # - keys: "ctrl+alt+8"               # Send focused window to Workspace 8 while staying on current workspace
+  # - keys: "ctrl+win+8"               # Send focused window to Workspace 8 while staying on current workspace
   #   command: move_to_workspace
   #   arg: "8"
-  # - keys: "ctrl+alt+9"               # Send focused window to Workspace 9 while staying on current workspace
+  # - keys: "ctrl+win+9"               # Send focused window to Workspace 9 while staying on current workspace
   #   command: move_to_workspace
   #   arg: "9"
 

@@ -8,11 +8,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.6"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.80"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/fjhwajda/tessera"
+repository = "https://github.com/builtbykev/tessera"
 description = "A security-first, ultra-lightweight Master-Stack tiling window manager for Windows written in Rust."
 keywords = ["windows", "tiling", "window-manager", "master-stack", "security"]
 categories = ["os::windows-apis", "command-line-utilities"]

@@ -26,9 +26,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindowTextW, LoadIconW,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindowTextW, KillTimer, LoadIconW,
     LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
     EVENT_SYSTEM_MOVESIZEEND, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     OBJID_WINDOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_NULL, WM_QUERYENDSESSION,
-    WM_RBUTTONUP, WNDCLASSW,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
 use crate::journal::RecoveryJournal;
@@ -376,17 +376,32 @@ fn build_tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     nid
 }
 
+const TIMER_SETTLE_ID: usize = 1;
+const SETTLE_CHECK_INTERVAL_MS: u32 = 200;
+const SETTLE_WINDOW_DURATION: Duration = Duration::from_secs(3);
+const SETTLE_MAX_CHECKS: u8 = 6;
+const SETTLE_DRIFT_THRESHOLD_PX: i32 = 16;
+
 struct RuntimeState {
     engine: TesseraEngine,
     hotkeys: HotkeyRegistry,
     tray: TrayIconGuard,
     journal: RecoveryJournal,
+    ctrl_hwnd: HWND,
     app_dir: PathBuf,
     config_path: PathBuf,
     self_elevated: bool,
     /// Windows recently hidden by Tessera so async `HIDE` / `MINIMIZE` / `FOREGROUND`
     /// feedback events cannot cause spurious window removal or workspace bounce-back.
     suppressed_hides: HashMap<WindowId, Instant>,
+    /// Newly opened windows watched briefly via a self-cancelling timer (0% idle CPU) to catch
+    /// browsers like Firefox that overwrite their tiled rect during startup or upgrade from a
+    /// non-resizable splash frame to a normal tiled window.
+    settling_windows: HashMap<WindowId, (Instant, u8)>,
+    settle_timer_active: bool,
+    /// Tracks the window currently displaying Tessera's native DWM focus border so we reset
+    /// the previous window cleanly on focus changes, pause, reload, or exit.
+    last_bordered: Option<(WindowId, [u8; 3])>,
 }
 
 impl RuntimeState {
@@ -394,6 +409,88 @@ impl RuntimeState {
         let now = Instant::now();
         self.suppressed_hides.retain(|_, until| *until > now);
         self.suppressed_hides.contains_key(&id)
+    }
+
+    fn track_settling(&mut self, id: WindowId) {
+        self.settling_windows
+            .insert(id, (Instant::now() + SETTLE_WINDOW_DURATION, 0));
+        if !self.settle_timer_active {
+            // SAFETY: Registers a lightweight self-cancelling UI-thread timer on our control window.
+            let ok = unsafe {
+                SetTimer(
+                    self.ctrl_hwnd,
+                    TIMER_SETTLE_ID,
+                    SETTLE_CHECK_INTERVAL_MS,
+                    None,
+                )
+            };
+            self.settle_timer_active = ok != 0;
+        }
+    }
+
+    fn stop_settle_timer_if_idle(&mut self) {
+        if self.settling_windows.is_empty() && self.settle_timer_active {
+            // SAFETY: Kills the settle timer when no windows are settling (0.0% idle CPU).
+            let _ = unsafe { KillTimer(self.ctrl_hwnd, TIMER_SETTLE_ID) };
+            self.settle_timer_active = false;
+        }
+    }
+
+    fn handle_settle_tick(&mut self) {
+        if self.engine.is_paused() {
+            self.settling_windows.clear();
+            self.stop_settle_timer_if_idle();
+            return;
+        }
+
+        let now = Instant::now();
+        let ids: Vec<WindowId> = self.settling_windows.keys().copied().collect();
+        let mut to_remove: Vec<WindowId> = Vec::new();
+        let mut cmds: Vec<PlatformCommand> = Vec::new();
+
+        for id in ids {
+            let Some((deadline, checks)) = self.settling_windows.get_mut(&id) else {
+                continue;
+            };
+            if now >= *deadline || *checks >= SETTLE_MAX_CHECKS || !self.engine.contains_window(id)
+            {
+                to_remove.push(id);
+                continue;
+            }
+            *checks = checks.saturating_add(1);
+
+            let hwnd = window::hwnd_from_id(id);
+            if self.engine.is_auto_floated(id) {
+                if let Some(info) = window::inspect_window(hwnd, self.self_elevated) {
+                    if !info.floating_hint {
+                        cmds.extend(self.engine.promote_if_resizable(&info));
+                        to_remove.push(id);
+                    }
+                }
+                continue;
+            }
+
+            if let Some(expected) = self.engine.expected_tiled_rect(id) {
+                if let Some(actual) = window::get_window_visible_rect(hwnd) {
+                    let drifted = (actual.x - expected.x).abs() >= SETTLE_DRIFT_THRESHOLD_PX
+                        || (actual.y - expected.y).abs() >= SETTLE_DRIFT_THRESHOLD_PX
+                        || (actual.width - expected.width).abs() >= SETTLE_DRIFT_THRESHOLD_PX
+                        || (actual.height - expected.height).abs() >= SETTLE_DRIFT_THRESHOLD_PX;
+                    if drifted {
+                        cmds.extend(self.engine.reapply_layout_for_window(id));
+                    }
+                }
+            }
+        }
+
+        for id in to_remove {
+            self.settling_windows.remove(&id);
+        }
+        self.stop_settle_timer_if_idle();
+
+        if !cmds.is_empty() {
+            self.dispatch_platform_commands(cmds);
+        }
     }
 
     fn dispatch_platform_commands(&mut self, cmds: Vec<PlatformCommand>) {
@@ -431,6 +528,35 @@ impl RuntimeState {
         if let Err(err) = self.journal.sync_hidden(&hidden) {
             eprintln!("[tessera] warning: failed to update recovery journal: {err}");
         }
+        self.sync_focus_border();
+    }
+
+    fn sync_focus_border(&mut self) {
+        let desired = if self.engine.is_paused() {
+            None
+        } else {
+            self.engine
+                .focused_window()
+                .zip(self.engine.focused_border_color())
+        };
+        if desired == self.last_bordered {
+            return;
+        }
+        if let Some((prev_id, _)) = self.last_bordered.take() {
+            if desired.map(|(id, _)| id) != Some(prev_id) {
+                window::set_window_border_color(prev_id, None);
+            }
+        }
+        if let Some((next_id, rgb)) = desired {
+            window::set_window_border_color(next_id, Some(rgb));
+            self.last_bordered = Some((next_id, rgb));
+        }
+    }
+
+    fn clear_focus_border(&mut self) {
+        if let Some((prev_id, _)) = self.last_bordered.take() {
+            window::set_window_border_color(prev_id, None);
+        }
     }
 
     fn handle_command(&mut self, cmd: Command) {
@@ -455,6 +581,7 @@ impl RuntimeState {
                     .engine
                     .reload_config(new_cfg.engine, &new_cfg.workspaces);
                 self.dispatch_platform_commands(cmds);
+                self.sync_focus_border();
                 eprintln!("[tessera] config reloaded cleanly.");
             }
             Err(err) => {
@@ -502,6 +629,7 @@ impl RuntimeState {
     }
 
     fn restore_all_windows(&mut self) {
+        self.clear_focus_border();
         let cmds = self.engine.restore_all_commands();
         self.dispatch_platform_commands(cmds);
     }
@@ -523,11 +651,21 @@ impl RuntimeState {
                     if let Some(info) = window::inspect_window(hwnd, self.self_elevated) {
                         let cmds = self.engine.add_window(&info);
                         self.dispatch_platform_commands(cmds);
+                        if self.engine.contains_window(id) {
+                            self.track_settling(id);
+                        }
+                    }
+                } else if self.engine.is_auto_floated(id) {
+                    if let Some(info) = window::inspect_window(hwnd, self.self_elevated) {
+                        let cmds = self.engine.promote_if_resizable(&info);
+                        self.dispatch_platform_commands(cmds);
                     }
                 }
             }
             EVENT_OBJECT_DESTROY => {
                 self.suppressed_hides.remove(&id);
+                self.settling_windows.remove(&id);
+                self.stop_settle_timer_if_idle();
                 let cmds = self.engine.remove_window(id);
                 self.dispatch_platform_commands(cmds);
             }
@@ -551,18 +689,36 @@ impl RuntimeState {
                     if let Some(info) = window::inspect_window(hwnd, self.self_elevated) {
                         let cmds = self.engine.add_window(&info);
                         self.dispatch_platform_commands(cmds);
+                        if self.engine.contains_window(id) {
+                            self.track_settling(id);
+                        }
                     }
                     return;
+                }
+                if self.engine.is_auto_floated(id) {
+                    if let Some(info) = window::inspect_window(hwnd, self.self_elevated) {
+                        let promote = self.engine.promote_if_resizable(&info);
+                        if !promote.is_empty() {
+                            self.dispatch_platform_commands(promote);
+                        }
+                    }
                 }
                 let cmds = self.engine.on_window_focused(id);
                 self.dispatch_platform_commands(cmds);
             }
             EVENT_SYSTEM_MOVESIZEEND => {
+                self.settling_windows.remove(&id);
+                self.stop_settle_timer_if_idle();
                 let target_mon = window::monitor_of_window(hwnd);
                 let visible_rect = window::get_window_visible_rect(hwnd);
-                let cmds = self
-                    .engine
-                    .on_window_move_size_end(id, target_mon, visible_rect);
+                let mut pt = POINT::default();
+                // SAFETY: Read-only Win32 cursor query with valid out-pointer.
+                let drop_point = unsafe { GetCursorPos(&mut pt) }
+                    .is_ok()
+                    .then_some((pt.x, pt.y));
+                let cmds =
+                    self.engine
+                        .on_window_move_size_end(id, target_mon, visible_rect, drop_point);
                 self.dispatch_platform_commands(cmds);
             }
             _ => {}
@@ -656,10 +812,14 @@ pub(crate) fn run(
         hotkeys,
         tray,
         journal,
+        ctrl_hwnd: hwnd,
         app_dir: app_dir.to_path_buf(),
         config_path: config_path.to_path_buf(),
         self_elevated,
         suppressed_hides: HashMap::new(),
+        settling_windows: HashMap::new(),
+        settle_timer_active: false,
+        last_bordered: None,
     };
     state.dispatch_platform_commands(initial_cmds);
 
@@ -879,6 +1039,12 @@ unsafe extern "system" fn wnd_proc(
                 MENU_QUIT => rt.restore_and_quit(),
                 _ => {}
             });
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_SETTLE_ID {
+                with_runtime(RuntimeState::handle_settle_tick);
+            }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {

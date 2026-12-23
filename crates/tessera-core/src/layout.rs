@@ -68,6 +68,43 @@ pub fn compute_layout_weighted(
     compute_layout_constrained(work_area, windows, params, stack_weights, &[])
 }
 
+/// Partitions window indices into `(master_indices, stack_indices)` for a workspace.
+///
+/// With the default `base_master_count == 1`:
+/// - 1..=5 windows: `[0]` is Master, `[1..]` dwindles in Stack (so 5 splits 4 horizontally).
+/// - 6+ windows: **no existing window jumps sides!** Index `5` (6th window) splits Master
+///   horizontally, and indices `6+` (7th, 8th, 9th, ...) dwindle the lower half of Master so
+///   every tile stays readable.
+///
+/// When the user explicitly sets `base_master_count >= 2` (YAML or mouse drag-split), the first
+/// `base_master_count` windows occupy Master contiguously.
+pub(crate) fn partition_master_stack(
+    base_master_count: usize,
+    total_windows: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    if total_windows == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    if base_master_count == 1 && total_windows >= 6 {
+        let mut masters = vec![0, 5];
+        let stack = vec![1, 2, 3, 4];
+        for idx in 6..total_windows {
+            masters.push(idx);
+        }
+        return (masters, stack);
+    }
+    let m = base_master_count.clamp(1, total_windows);
+    ((0..m).collect(), (m..total_windows).collect())
+}
+
+/// Computes the effective master count for a workspace (matches [`partition_master_stack`]).
+#[cfg(test)]
+pub(crate) fn effective_master_count(base_master_count: usize, total_windows: usize) -> usize {
+    partition_master_stack(base_master_count, total_windows)
+        .0
+        .len()
+}
+
 /// Computes deterministic, non-overlapping window rectangles with optional `stack_weights` and
 /// per-window minimum size hints (`min_sizes`, aligned 1:1 with `windows`).
 ///
@@ -97,7 +134,7 @@ pub fn compute_layout_constrained(
     }
 
     let n = windows.len();
-    let master_count = params.master_count.clamp(1, n);
+    let (master_indices, stack_indices) = partition_master_stack(params.master_count, n);
     let ratio = if params.master_ratio.is_finite() {
         params
             .master_ratio
@@ -105,11 +142,10 @@ pub fn compute_layout_constrained(
     } else {
         0.55
     };
-
     let min_for = |idx: usize| -> MinSize { min_sizes.get(idx).copied().unwrap_or_default() };
 
     // If all windows belong to the master region, divide the full usable area among them.
-    if master_count == n {
+    if stack_indices.is_empty() {
         let rects = match params.orientation {
             Orientation::MasterLeft | Orientation::MasterRight => {
                 let mins: Vec<i32> = (0..n).map(|i| min_for(i).height).collect();
@@ -128,64 +164,62 @@ pub fn compute_layout_constrained(
             .collect();
     }
 
-    let stack_count = n - master_count;
-    let (master_min_primary, stack_min_primary) = match params.orientation {
-        Orientation::MasterLeft | Orientation::MasterRight => (
-            (0..master_count)
-                .map(|i| min_for(i).width)
-                .max()
-                .unwrap_or(0),
-            (master_count..n)
-                .map(|i| min_for(i).width)
-                .max()
-                .unwrap_or(0),
-        ),
-        Orientation::MasterTop | Orientation::MasterBottom => (
-            (0..master_count)
-                .map(|i| min_for(i).height)
-                .max()
-                .unwrap_or(0),
-            (master_count..n)
-                .map(|i| min_for(i).height)
-                .max()
-                .unwrap_or(0),
-        ),
+    let split_top_bottom = matches!(
+        params.orientation,
+        Orientation::MasterLeft | Orientation::MasterRight
+    );
+    let master_min_vec: Vec<MinSize> = master_indices.iter().map(|&i| min_for(i)).collect();
+    let stack_min_vec: Vec<MinSize> = stack_indices.iter().map(|&i| min_for(i)).collect();
+    let m_sub = subtree_min_size(&master_min_vec, inner, split_top_bottom);
+    let s_sub = subtree_min_size(&stack_min_vec, inner, split_top_bottom);
+    let (m_min_p, s_min_p) = if split_top_bottom {
+        (m_sub.width, s_sub.width)
+    } else {
+        (m_sub.height, s_sub.height)
     };
 
-    let (master_area, stack_area) = split_master_stack(
-        usable,
-        ratio,
+    let (master_area, stack_area) =
+        split_master_stack(usable, ratio, inner, params.orientation, m_min_p, s_min_p);
+
+    let mut master_rects = Vec::with_capacity(master_indices.len());
+    split_dwindle_stack(
+        master_area,
         inner,
-        params.orientation,
-        master_min_primary,
-        stack_min_primary,
+        split_top_bottom,
+        &[],
+        &master_min_vec,
+        &mut master_rects,
     );
 
-    let (master_rects, stack_rects) = match params.orientation {
-        Orientation::MasterLeft | Orientation::MasterRight => {
-            let m_mins: Vec<i32> = (0..master_count).map(|i| min_for(i).height).collect();
-            let s_mins: Vec<i32> = (master_count..n).map(|i| min_for(i).height).collect();
-            (
-                split_vertical(master_area, master_count, inner, &[], &m_mins),
-                split_vertical(stack_area, stack_count, inner, stack_weights, &s_mins),
-            )
-        }
-        Orientation::MasterTop | Orientation::MasterBottom => {
-            let m_mins: Vec<i32> = (0..master_count).map(|i| min_for(i).width).collect();
-            let s_mins: Vec<i32> = (master_count..n).map(|i| min_for(i).width).collect();
-            (
-                split_horizontal(master_area, master_count, inner, &[], &m_mins),
-                split_horizontal(stack_area, stack_count, inner, stack_weights, &s_mins),
-            )
-        }
-    };
+    let mut stack_rects = Vec::with_capacity(stack_indices.len());
+    split_dwindle_stack(
+        stack_area,
+        inner,
+        split_top_bottom,
+        stack_weights,
+        &stack_min_vec,
+        &mut stack_rects,
+    );
 
-    let mut out = Vec::with_capacity(n);
-    for (&id, rect) in windows[..master_count].iter().zip(master_rects) {
-        out.push(WindowPlacement { id, rect });
+    // Emit placements in the original `windows` slice order so callers can index by `windows`.
+    let mut out = vec![
+        WindowPlacement {
+            id: WindowId(0),
+            rect: usable
+        };
+        n
+    ];
+    for (&idx, rect) in master_indices.iter().zip(master_rects) {
+        out[idx] = WindowPlacement {
+            id: windows[idx],
+            rect,
+        };
     }
-    for (&id, rect) in windows[master_count..].iter().zip(stack_rects) {
-        out.push(WindowPlacement { id, rect });
+    for (&idx, rect) in stack_indices.iter().zip(stack_rects) {
+        out[idx] = WindowPlacement {
+            id: windows[idx],
+            rect,
+        };
     }
     out
 }
@@ -394,6 +428,105 @@ fn split_master_stack(
                 );
                 (master, stack)
             }
+        }
+    }
+}
+
+/// Recursively estimates the minimum bounding box required by a dwindle-split stack slice.
+fn subtree_min_size(min_sizes: &[MinSize], gap: i32, split_top_bottom: bool) -> MinSize {
+    match min_sizes {
+        [] => MinSize::default(),
+        [only] => *only,
+        [first, rest @ ..] => {
+            let tail = subtree_min_size(rest, gap, !split_top_bottom);
+            let add_gap = |a: i32, b: i32| {
+                if a > 0 && b > 0 {
+                    a.saturating_add(b).saturating_add(gap.max(0))
+                } else {
+                    a.max(b)
+                }
+            };
+            if split_top_bottom {
+                MinSize {
+                    width: first.width.max(tail.width),
+                    height: add_gap(first.height, tail.height),
+                }
+            } else {
+                MinSize {
+                    width: add_gap(first.width, tail.width),
+                    height: first.height.max(tail.height),
+                }
+            }
+        }
+    }
+}
+
+/// Recursively lays out the stack region using alternating dwindle splits:
+/// - 1 stack window: fills `area`
+/// - 2 stack windows: horizontal split (top/bottom in `MasterLeft`/`MasterRight`, side-by-side when rotated)
+/// - 3+ stack windows: keeps the first slot at the top/left and dwindles the remaining area
+///   alternating vertical -> horizontal -> vertical so tiles never collapse into thin strips.
+fn split_dwindle_stack(
+    area: Rect,
+    gap: i32,
+    split_top_bottom: bool,
+    weights: &[f32],
+    min_sizes: &[MinSize],
+    out: &mut Vec<Rect>,
+) {
+    match min_sizes {
+        [] => {}
+        [_only] => out.push(area),
+        [first_min, rest_mins @ ..] => {
+            let tail_min = subtree_min_size(rest_mins, gap, !split_top_bottom);
+            let pair_weights: [f32; 2] =
+                if weights.len() == 2 && weights.iter().all(|w| w.is_finite() && *w > 0.0) {
+                    [weights[0], weights[1]]
+                } else if weights.len() > 2
+                    && weights[0].is_finite()
+                    && weights[0] > 0.0
+                    && weights[1].is_finite()
+                    && weights[1] > 0.0
+                {
+                    // Preserve ratio control on the leading split while keeping subsequent
+                    // dwindle splits balanced at 50/50 unless explicitly customized.
+                    [weights[0], weights[1]]
+                } else {
+                    [1.0, 1.0]
+                };
+
+            let pair_rects = if split_top_bottom {
+                split_vertical(
+                    area,
+                    2,
+                    gap,
+                    &pair_weights,
+                    &[first_min.height, tail_min.height],
+                )
+            } else {
+                split_horizontal(
+                    area,
+                    2,
+                    gap,
+                    &pair_weights,
+                    &[first_min.width, tail_min.width],
+                )
+            };
+
+            out.push(pair_rects[0]);
+            let next_weights = if weights.len() > 2 {
+                &weights[1..]
+            } else {
+                &[]
+            };
+            split_dwindle_stack(
+                pair_rects[1],
+                gap,
+                !split_top_bottom,
+                next_weights,
+                rest_mins,
+                out,
+            );
         }
     }
 }
@@ -670,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn master_left_with_three_stack_windows_exact_geometry() {
+    fn master_left_with_three_stack_windows_dwindles_cleanly() {
         let params = LayoutParams {
             inner_gap: 8,
             outer_gap: 8,
@@ -684,15 +817,80 @@ mod tests {
         assert_eq!(out.len(), 4);
         assert_no_overlaps_and_in_bounds(SCREEN, &out);
 
-        // Master is left half, stack is right half vertically split into 3
+        // Master (1) is left half; right stack starts with horizontal split (2 top),
+        // then dwindles vertically on the bottom half (3 bottom-left | 4 bottom-right).
         assert_eq!(out[0].rect.x, 8);
         assert_eq!(out[0].rect.y, 8);
         assert_eq!(out[0].rect.height, 1024);
         assert_eq!(out[1].rect.x, out[0].rect.right() + 8);
         assert_eq!(out[1].rect.right(), 1912);
-        assert_eq!(out[3].rect.bottom(), 1032);
         assert_eq!(out[2].rect.y, out[1].rect.bottom() + 8);
-        assert_eq!(out[3].rect.y, out[2].rect.bottom() + 8);
+        assert_eq!(out[3].rect.y, out[1].rect.bottom() + 8);
+        assert_eq!(out[3].rect.x, out[2].rect.right() + 8);
+        assert_eq!(out[2].rect.bottom(), 1032);
+        assert_eq!(out[3].rect.bottom(), 1032);
+        assert_eq!(out[3].rect.right(), 1912);
+    }
+
+    #[test]
+    fn dwindle_stack_auto_splits_master_at_six_without_moving_existing_windows() {
+        let params = LayoutParams::default();
+        let ids5 = [
+            WindowId(1),
+            WindowId(2),
+            WindowId(3),
+            WindowId(4),
+            WindowId(5),
+        ];
+        let out5 = compute_layout(SCREEN, &ids5, params);
+        assert_eq!(out5.len(), 5);
+        assert_no_overlaps_and_in_bounds(SCREEN, &out5);
+        // At 5 windows, Master (W1) is still full height; W5 splits W4 horizontally on the right.
+        assert_eq!(out5[0].rect.height, 1024);
+        assert!(out5[4].rect.y > out5[3].rect.y);
+        assert_eq!(out5[4].rect.x, out5[3].rect.x);
+
+        let ids6 = [
+            WindowId(1),
+            WindowId(2),
+            WindowId(3),
+            WindowId(4),
+            WindowId(5),
+            WindowId(6),
+        ];
+        let out6 = compute_layout(SCREEN, &ids6, params);
+        assert_eq!(out6.len(), 6);
+        assert_no_overlaps_and_in_bounds(SCREEN, &out6);
+        // Existing stack windows W2..W5 stay in their EXACT same slots when W6 arrives!
+        assert_eq!(out6[1].rect, out5[1].rect);
+        assert_eq!(out6[2].rect, out5[2].rect);
+        assert_eq!(out6[3].rect, out5[3].rect);
+        assert_eq!(out6[4].rect, out5[4].rect);
+        // W6 splits Master (W1) horizontally directly underneath W1 on the left!
+        assert_eq!(out6[5].rect.x, out6[0].rect.x);
+        assert_eq!(out6[5].rect.width, out6[0].rect.width);
+        assert_eq!(out6[5].rect.y, out6[0].rect.bottom() + params.inner_gap);
+
+        let ids8 = [
+            WindowId(1),
+            WindowId(2),
+            WindowId(3),
+            WindowId(4),
+            WindowId(5),
+            WindowId(6),
+            WindowId(7),
+            WindowId(8),
+        ];
+        let out8 = compute_layout(SCREEN, &ids8, params);
+        assert_eq!(out8.len(), 8);
+        assert_no_overlaps_and_in_bounds(SCREEN, &out8);
+        // Right stack W2..W5 untouched; left lower master dwindles: W6 left of (W7 / W8)
+        assert_eq!(out8[1].rect, out5[1].rect);
+        assert!(out8[6].rect.x > out8[5].rect.x);
+        assert_eq!(out8[6].rect.y, out8[5].rect.y);
+        assert!(out8[7].rect.y > out8[6].rect.y);
+        assert_eq!(out8[7].rect.x, out8[6].rect.x);
+        assert_eq!(effective_master_count(1, 8), 4);
     }
 
     #[test]
@@ -787,31 +985,47 @@ mod tests {
         let ids = [WindowId(1), WindowId(2), WindowId(3), WindowId(4)];
         let out = compute_layout(SCREEN, &ids, LayoutParams::default());
 
-        // From top-right stack (2): Left goes to Master (1), Down goes to middle stack (3)
+        // Dwindle stack layout: [1 | (2 / (3 | 4))]
+        // From top-right stack (2): Left -> Master (1), Down -> 3 or 4
         assert_eq!(
             find_neighbor(&out, WindowId(2), Direction::Left),
             Some(WindowId(1))
         );
-        assert_eq!(
+        assert!(matches!(
             find_neighbor(&out, WindowId(2), Direction::Down),
-            Some(WindowId(3))
-        );
+            Some(WindowId(3 | 4))
+        ));
         assert_eq!(find_neighbor(&out, WindowId(2), Direction::Up), None);
-        assert_eq!(find_neighbor(&out, WindowId(2), Direction::Right), None);
+        // W4's center sits to the right of W2's center in the dwindle grid
+        assert_eq!(
+            find_neighbor(&out, WindowId(2), Direction::Right),
+            Some(WindowId(4))
+        );
 
-        // From middle stack (3): Up -> 2, Down -> 4, Left -> 1
+        // From bottom-left stack (3): Up -> 2, Right -> 4, Left -> 1
         assert_eq!(
             find_neighbor(&out, WindowId(3), Direction::Up),
             Some(WindowId(2))
         );
         assert_eq!(
-            find_neighbor(&out, WindowId(3), Direction::Down),
+            find_neighbor(&out, WindowId(3), Direction::Right),
             Some(WindowId(4))
         );
         assert_eq!(
             find_neighbor(&out, WindowId(3), Direction::Left),
             Some(WindowId(1))
         );
+
+        // From bottom-right stack (4): Up -> 2, Left -> 3, Right -> None
+        assert_eq!(
+            find_neighbor(&out, WindowId(4), Direction::Up),
+            Some(WindowId(2))
+        );
+        assert_eq!(
+            find_neighbor(&out, WindowId(4), Direction::Left),
+            Some(WindowId(3))
+        );
+        assert_eq!(find_neighbor(&out, WindowId(4), Direction::Right), None);
 
         // From Master (1): Right goes into stack
         assert!(find_neighbor(&out, WindowId(1), Direction::Right).is_some());
@@ -827,22 +1041,26 @@ mod tests {
         let ids = [WindowId(1), WindowId(2), WindowId(3), WindowId(4)];
         let out = compute_layout(SCREEN, &ids, params);
 
-        // Stack is horizontally arranged below Master (1): [2 | 3 | 4]
+        // Rotated dwindle stack below Master (1): [2 | (3 / 4)]
         assert_eq!(
             find_neighbor(&out, WindowId(2), Direction::Up),
             Some(WindowId(1))
         );
-        assert_eq!(
+        assert!(matches!(
             find_neighbor(&out, WindowId(2), Direction::Right),
-            Some(WindowId(3))
-        );
+            Some(WindowId(3 | 4))
+        ));
         assert_eq!(
             find_neighbor(&out, WindowId(3), Direction::Left),
             Some(WindowId(2))
         );
         assert_eq!(
-            find_neighbor(&out, WindowId(3), Direction::Right),
+            find_neighbor(&out, WindowId(3), Direction::Down),
             Some(WindowId(4))
+        );
+        assert_eq!(
+            find_neighbor(&out, WindowId(4), Direction::Up),
+            Some(WindowId(3))
         );
         assert_eq!(
             find_neighbor(&out, WindowId(3), Direction::Up),
@@ -887,8 +1105,14 @@ mod tests {
         ];
         let out = compute_layout_constrained(small_screen, &ids, params, &[], &mins);
         assert_no_overlaps_and_in_bounds(small_screen, &out);
-        assert!(out[1].rect.height >= 80);
-        assert!(out[2].rect.height > out[1].rect.height);
+        // With dwindle stack, W3 & W4 sit side-by-side below W2 so both receive full height demand
+        assert!(out[1].rect.height >= 120);
+        assert!(out[2].rect.height >= 400);
+        assert!(out[3].rect.height >= 400);
+        assert_eq!(
+            out[2].rect.bottom(),
+            small_screen.bottom() - params.outer_gap
+        );
         assert_eq!(
             out[3].rect.bottom(),
             small_screen.bottom() - params.outer_gap

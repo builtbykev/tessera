@@ -5,7 +5,8 @@ use tessera_core::{HideMethod, MinSize, MonitorId, Rect, WindowId, WindowInfo, W
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
+    DWMWA_COLOR_DEFAULT, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -283,27 +284,28 @@ pub(crate) fn apply_layout(placements: &[WindowPlacement]) -> Vec<(WindowId, Min
         return Vec::new();
     }
 
-    let mut prepared: Vec<(HWND, WindowId, Rect, Rect, bool)> =
+    let mut prepared: Vec<(HWND, WindowId, Rect, Rect, bool, bool)> =
         Vec::with_capacity(placements.len());
     for p in placements {
         let hwnd = hwnd_from_id(p.id);
         // SAFETY: Read-only window state checks on `hwnd`.
-        let is_hung = unsafe {
+        let (is_hung, was_zoomed) = unsafe {
             if !IsWindow(hwnd).as_bool() {
                 continue;
             }
             let hung = IsHungAppWindow(hwnd).as_bool();
-            if IsZoomed(hwnd).as_bool() {
+            let zoomed = IsZoomed(hwnd).as_bool();
+            if zoomed {
                 if hung {
                     let _ = ShowWindowAsync(hwnd, SW_RESTORE);
                 } else {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
             }
-            hung
+            (hung, zoomed)
         };
         let adjusted = compensate_dwm_borders(hwnd, p.rect);
-        prepared.push((hwnd, p.id, p.rect, adjusted, is_hung));
+        prepared.push((hwnd, p.id, p.rect, adjusted, is_hung, was_zoomed));
     }
 
     if prepared.is_empty() {
@@ -317,7 +319,7 @@ pub(crate) fn apply_layout(placements: &[WindowPlacement]) -> Vec<(WindowId, Min
         let mut applied_batch = false;
         if let Ok(mut hdwp) = BeginDeferWindowPos(prepared.len() as i32) {
             let mut batch_ok = true;
-            for &(hwnd, _, _, r, is_hung) in &prepared {
+            for &(hwnd, _, _, r, is_hung, _) in &prepared {
                 let flags = if is_hung {
                     base_flags | SWP_ASYNCWINDOWPOS
                 } else {
@@ -346,7 +348,7 @@ pub(crate) fn apply_layout(placements: &[WindowPlacement]) -> Vec<(WindowId, Min
 
         if !applied_batch {
             // Safe fallback if a single window closed mid-batch: position remaining windows individually.
-            for &(hwnd, _, _, r, is_hung) in &prepared {
+            for &(hwnd, _, _, r, is_hung, _) in &prepared {
                 if IsWindow(hwnd).as_bool() {
                     let flags = if is_hung {
                         base_flags | SWP_ASYNCWINDOWPOS
@@ -360,10 +362,11 @@ pub(crate) fn apply_layout(placements: &[WindowPlacement]) -> Vec<(WindowId, Min
     }
 
     // Read-only post-layout check: detect windows that refused to shrink below their native
-    // Windows minimum size (`WM_GETMINMAXINFO`). Skip hung/async windows whose move is still pending.
+    // Windows minimum size (`WM_GETMINMAXINFO`). Skip hung/async windows and windows just
+    // restored from maximized (`was_zoomed`) so restore animations never pollute `min_size`.
     let mut overflows = Vec::new();
-    for &(hwnd, id, target, _, is_hung) in &prepared {
-        if is_hung {
+    for &(hwnd, id, target, _, is_hung, was_zoomed) in &prepared {
+        if is_hung || was_zoomed {
             continue;
         }
         if let Some(actual) = get_window_visible_rect(hwnd) {
@@ -506,6 +509,27 @@ pub(crate) fn close_window(id: WindowId) {
     unsafe {
         if IsWindow(hwnd).as_bool() {
             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Applies or resets the native Windows 11 window border color via `DWMWA_BORDER_COLOR`.
+/// Zero overlays, zero injection, zero CPU overhead; silently ignored on Windows 10.
+pub(crate) fn set_window_border_color(id: WindowId, rgb: Option<[u8; 3]>) {
+    let hwnd = hwnd_from_id(id);
+    let colorref: u32 = match rgb {
+        Some([r, g, b]) => u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16),
+        None => DWMWA_COLOR_DEFAULT,
+    };
+    // SAFETY: `IsWindow` guards handle validity and `colorref` is a valid 4-byte COLORREF out-param.
+    unsafe {
+        if IsWindow(hwnd).as_bool() {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                std::ptr::from_ref(&colorref).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            );
         }
     }
 }
