@@ -186,7 +186,7 @@ cargo build --release --target x86_64-pc-windows-msvc --bin tessera
 
 ## Support
 
-Tessera is free and open-source. If you find it useful and want to buy me a coffee: [buymeacoffee.com/fjhw](https://buymeacoffee.com/fjhw)
+Tessera is free and open-source. If you find it useful and want to buy me a coffee: [buymeacoffee.com/builtbykev](https://buymeacoffee.com/builtbykev)
 
 ## Credits & License
 
