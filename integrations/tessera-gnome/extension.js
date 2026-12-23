@@ -4,6 +4,7 @@
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 
@@ -34,10 +35,23 @@ export default class TesseraExtension extends Extension {
         this._order = [];
         this._wsState = new Map();
         this._signals = [];
+        this._idleIds = new Set();
+        this._timeoutIds = new Set();
 
         this._connect(global.display, 'window-created', (_d, win) => {
             this._trackWindow(win);
-            this._tileWindowTarget(win);
+            this._scheduleTile(() => this._tileWindowTarget(win));
+        });
+        this._connect(global.window_manager, 'map', (_wm, actor) => {
+            const win = actor?.get_meta_window?.();
+            if (win) {
+                this._trackWindow(win);
+                this._scheduleTile(() => this._tileWindowTarget(win));
+                this._scheduleDelayedTile(120, () => this._tileWindowTarget(win));
+            }
+        });
+        this._connect(global.window_manager, 'destroy', () => {
+            this._scheduleTile(() => this._tileActiveWorkspace());
         });
         this._connect(global.display, 'grab-op-end', (_d, win) => {
             this._onGrabOpEnd(win);
@@ -93,6 +107,12 @@ export default class TesseraExtension extends Extension {
     }
 
     disable() {
+        for (const id of this._idleIds)
+            GLib.Source.remove(id);
+        this._idleIds.clear();
+        for (const id of this._timeoutIds)
+            GLib.Source.remove(id);
+        this._timeoutIds.clear();
         for (const name of KEYBINDING_NAMES)
             Main.wm.removeKeybinding(name);
         for (const [obj, id] of this._signals)
@@ -102,6 +122,24 @@ export default class TesseraExtension extends Extension {
         this._order = [];
         this._wsState.clear();
         this._settings = null;
+    }
+
+    _scheduleTile(fn) {
+        const id = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._idleIds.delete(id);
+            fn();
+            return GLib.SOURCE_REMOVE;
+        });
+        this._idleIds.add(id);
+    }
+
+    _scheduleDelayedTile(ms, fn) {
+        const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+            this._timeoutIds.delete(id);
+            fn();
+            return GLib.SOURCE_REMOVE;
+        });
+        this._timeoutIds.add(id);
     }
 
     _connect(obj, signal, callback) {
@@ -189,7 +227,7 @@ export default class TesseraExtension extends Extension {
             st.masterCount = 1;
             st.dragSplitMaster = false;
         }
-        const area = Main.layoutManager.get_work_area_for_monitor(monIdx);
+        const area = ws.get_work_area_for_monitor(monIdx);
         const rects = computeTesseraLayout(
             {x: area.x, y: area.y, width: area.width, height: area.height},
             wins.length,
@@ -207,9 +245,13 @@ export default class TesseraExtension extends Extension {
         for (let i = 0; i < wins.length; i++) {
             const win = wins[i];
             const r = rects[i];
-            if (win.get_maximized() !== 0)
+            if (typeof win.is_maximized === 'function') {
+                if (win.is_maximized())
+                    win.unmaximize();
+            } else if (win.get_maximized() !== 0) {
                 win.unmaximize(Meta.MaximizeFlags.BOTH);
-            win.move_resize_frame(false, r.x, r.y, r.width, r.height);
+            }
+            win.move_resize_frame(true, r.x, r.y, r.width, r.height);
         }
     }
 
@@ -230,7 +272,7 @@ export default class TesseraExtension extends Extension {
         const st = this._stateFor(ws.index(), monIdx);
         const inner = this._settings.get_int('inner-gap');
         const outer = this._settings.get_int('outer-gap');
-        const area = Main.layoutManager.get_work_area_for_monitor(monIdx);
+        const area = ws.get_work_area_for_monitor(monIdx);
         const orient = ORIENTATIONS[st.orientationIdx];
         const rects = computeTesseraLayout(
             {x: area.x, y: area.y, width: area.width, height: area.height},
@@ -313,7 +355,7 @@ export default class TesseraExtension extends Extension {
         if (st.monocle) {
             targetIdx = (idx + (dir === 'right' || dir === 'down' ? 1 : -1) + wins.length) % wins.length;
         } else {
-            const area = Main.layoutManager.get_work_area_for_monitor(monIdx);
+            const area = ws.get_work_area_for_monitor(monIdx);
             const rects = computeTesseraLayout(
                 {x: area.x, y: area.y, width: area.width, height: area.height},
                 wins.length,
