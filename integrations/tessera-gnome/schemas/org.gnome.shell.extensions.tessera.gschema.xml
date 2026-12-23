@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.tessera" path="/org/gnome/shell/extensions/tessera/">
+    <key name="inner-gap" type="i">
+      <default>8</default>
+      <range min="0" max="200"/>
+      <summary>Inner gap in pixels</summary>
+    </key>
+    <key name="outer-gap" type="i">
+      <default>8</default>
+      <range min="0" max="200"/>
+      <summary>Outer gap in pixels</summary>
+    </key>
+    <key name="master-ratio" type="d">
+      <default>0.55</default>
+      <range min="0.15" max="0.85"/>
+      <summary>Default master area fraction</summary>
+    </key>
+    <key name="resize-step" type="d">
+      <default>0.025</default>
+      <range min="0.01" max="0.40"/>
+      <summary>Master resize step</summary>
+    </key>
+    <key name="focus-left" type="as"><default>['&lt;Alt&gt;h']</default></key>
+    <key name="focus-down" type="as"><default>['&lt;Alt&gt;j']</default></key>
+    <key name="focus-up" type="as"><default>['&lt;Alt&gt;k']</default></key>
+    <key name="focus-right" type="as"><default>['&lt;Alt&gt;l']</default></key>
+    <key name="move-left" type="as"><default>['&lt;Alt&gt;&lt;Shift&gt;h']</default></key>
+    <key name="move-down" type="as"><default>['&lt;Alt&gt;&lt;Shift&gt;j']</default></key>
+    <key name="move-up" type="as"><default>['&lt;Alt&gt;&lt;Shift&gt;k']</default></key>
+    <key name="move-right" type="as"><default>['&lt;Alt&gt;&lt;Shift&gt;l']</default></key>
+    <key name="swap-with-master" type="as"><default>['&lt;Alt&gt;Return']</default></key>
+    <key name="rotate-layout" type="as"><default>['&lt;Alt&gt;r']</default></key>
+    <key name="toggle-monocle" type="as"><default>['&lt;Alt&gt;m']</default></key>
+    <key name="shrink-master" type="as"><default>['&lt;Alt&gt;period']</default></key>
+    <key name="grow-master" type="as"><default>['&lt;Alt&gt;minus']</default></key>
+    <key name="toggle-floating" type="as"><default>['&lt;Alt&gt;&lt;Shift&gt;f']</default></key>
+    <key name="toggle-pause" type="as"><default>['&lt;Alt&gt;&lt;Shift&gt;p']</default></key>
+    <key name="retile-workspace" type="as"><default>['&lt;Alt&gt;&lt;Shift&gt;r']</default></key>
+  </schema>
+</schemalist>

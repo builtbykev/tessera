@@ -37,6 +37,26 @@ No installer or runtime dependencies required (statically linked):
 
 Tip: Disabling **Animation effects** in Windows Settings (*Accessibility → Visual effects*) removes the fade/zoom animation when new windows tile.
 
+### KDE Plasma 6 (Linux Wayland & X11)
+
+Download `tessera-kwin.kwinscript` from [Releases](https://github.com/builtbykev/tessera/releases), then run:
+
+```bash
+kpackagetool6 -t KWin/Script -i tessera-kwin.kwinscript
+```
+
+Enable **Tessera** in *System Settings → Window Management → KWin Scripts* (see [integrations/tessera-kwin/README.md](integrations/tessera-kwin/README.md)).
+
+### GNOME Shell 45+ (Fedora Workstation & Ubuntu)
+
+Download `tessera-gnome.shell-extension.zip` from [Releases](https://github.com/builtbykev/tessera/releases), then run:
+
+```bash
+gnome-extensions install --force tessera-gnome.shell-extension.zip
+```
+
+Log out/in on Wayland and enable **Tessera** in the *Extensions* app (see [integrations/tessera-gnome/README.md](integrations/tessera-gnome/README.md)).
+
 ## Layout Modes
 
 ```text
@@ -51,7 +71,7 @@ Tip: Disabling **Animation effects** in Windows Settings (*Accessibility → Vis
 ## Features
 
 **Layout**
-- Master-Stack with a **dwindle stack**: windows 1–5 keep Master full height while dwindling the stack (`4`/`5` split cleanly on the right); from window 6 onward Master splits horizontally and dwindles downward without moving existing windows. Resize via keyboard (`Alt+.` / `Alt+-`) or mouse border dragging, and drag a window by its titlebar onto another window to swap — or onto the top/bottom edge of Master to split Master horizontally.
+- Master-Stack with a **symmetric dwindle stack**: windows 1–6 keep Master full height (`W5` splits `W4`, `W6` splits `W3` into a clean 2x2 grid); from window 7 onward Master splits horizontally and balances overflow tiles fairly without moving existing windows. Resize via keyboard (`Alt+.` / `Alt+-`) or mouse border dragging, and drag a window by its titlebar onto another window to swap — or onto the top/bottom edge of Master to split Master horizontally.
 - **Focused window border (Windows 11):** highlights the active window via native `DWMWA_BORDER_COLOR` (`#F97316` by default; customizable or comment out `focused_border_color` in `config.yaml` to disable). Zero overlays, zero injection, ignored silently on Windows 10.
 - 90° rotation (`Alt+R`): `MasterLeft` -> `MasterTop` -> `MasterRight` -> `MasterBottom`.
 - Monocle mode (`Alt+M`): active window fills the workspace; cycle with `Alt+H/J/K/L`.

@@ -1,0 +1,21 @@
+{
+    "KPackageStructure": "KWin/Script",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "builtbykev"
+            }
+        ],
+        "Category": "Window Management",
+        "Description": "Security-first Master-Stack & Dwindle tiling for KDE Plasma 6 (no root, no ports, no keylogger hooks).",
+        "Icon": "preferences-system-windows",
+        "Id": "tessera",
+        "License": "MIT OR Apache-2.0",
+        "Name": "Tessera",
+        "Version": "0.2.2",
+        "Website": "https://github.com/builtbykev/tessera"
+    },
+    "X-KDE-ConfigModule": "kwin/effects/configs/kcm_kwin4_genericscripted",
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js"
+}

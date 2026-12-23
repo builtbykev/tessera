@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>KWin::TesseraConfigForm</class>
+ <widget class="QWidget" name="KWin::TesseraConfigForm">
+  <layout class="QFormLayout" name="formLayout">
+   <item row="0" column="0">
+    <widget class="QLabel" name="innerGapLabel">
+     <property name="text"><string>Inner gap (px):</string></property>
+    </widget>
+   </item>
+   <item row="0" column="1">
+    <widget class="QSpinBox" name="kcfg_innerGap">
+     <property name="minimum"><number>0</number></property>
+     <property name="maximum"><number>200</number></property>
+    </widget>
+   </item>
+   <item row="1" column="0">
+    <widget class="QLabel" name="outerGapLabel">
+     <property name="text"><string>Outer gap (px):</string></property>
+    </widget>
+   </item>
+   <item row="1" column="1">
+    <widget class="QSpinBox" name="kcfg_outerGap">
+     <property name="minimum"><number>0</number></property>
+     <property name="maximum"><number>200</number></property>
+    </widget>
+   </item>
+   <item row="2" column="0">
+    <widget class="QLabel" name="masterRatioLabel">
+     <property name="text"><string>Master ratio (%):</string></property>
+    </widget>
+   </item>
+   <item row="2" column="1">
+    <widget class="QSpinBox" name="kcfg_masterRatioPercent">
+     <property name="minimum"><number>15</number></property>
+     <property name="maximum"><number>85</number></property>
+    </widget>
+   </item>
+   <item row="3" column="0">
+    <widget class="QLabel" name="resizeStepLabel">
+     <property name="text"><string>Resize step (%):</string></property>
+    </widget>
+   </item>
+   <item row="3" column="1">
+    <widget class="QDoubleSpinBox" name="kcfg_resizeStepPercent">
+     <property name="minimum"><double>1.0</double></property>
+     <property name="maximum"><double>40.0</double></property>
+     <property name="singleStep"><double>0.5</double></property>
+    </widget>
+   </item>
+   <item row="4" column="0">
+    <widget class="QLabel" name="ignoreLabel">
+     <property name="text"><string>Ignored window classes:</string></property>
+    </widget>
+   </item>
+   <item row="4" column="1">
+    <widget class="QLineEdit" name="kcfg_ignoreClasses"/>
+   </item>
+  </layout>
+ </widget>
+</ui>

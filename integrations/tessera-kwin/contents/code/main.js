@@ -1,0 +1,660 @@
+// Tessera for KDE Plasma 6 (KWin Wayland & X11)
+// Security-first Master-Stack + Dwindle tiling script.
+// Zero root privileges, zero network ports, zero shell execution, zero keylogger hooks.
+// Licensed under MIT OR Apache-2.0.
+
+var MIN_MASTER_RATIO = 0.15;
+var MAX_MASTER_RATIO = 0.85;
+var MIN_SPLIT_RATIO = 0.15;
+var MAX_SPLIT_RATIO = 0.85;
+var ORIENTATIONS = ["MasterLeft", "MasterTop", "MasterRight", "MasterBottom"];
+
+function clamp(v, lo, hi) {
+    return Math.max(lo, Math.min(hi, v));
+}
+
+function insetRect(rect, gap) {
+    var g = Math.max(0, Math.round(gap));
+    var maxX = Math.floor(Math.max(0, rect.width - 1) / 2);
+    var maxY = Math.floor(Math.max(0, rect.height - 1) / 2);
+    var ix = clamp(g, 0, maxX);
+    var iy = clamp(g, 0, maxY);
+    return {
+        x: rect.x + ix,
+        y: rect.y + iy,
+        width: Math.max(1, rect.width - 2 * ix),
+        height: Math.max(1, rect.height - 2 * iy)
+    };
+}
+
+// Mirrors Tessera Core `partition_master_stack`:
+// - 1..6 windows: [0] is Master, [1..] fills Stack (W5 splits W4, W6 splits W3 into a 2x2 grid).
+// - 7+ windows: index 6 splits Master horizontally without moving W2..W6,
+//   and indices 7+ balance fairly inside the second half of Master.
+function partitionMasterStack(baseMasterCount, total) {
+    if (total <= 0) {
+        return { masters: [], stack: [] };
+    }
+    if (baseMasterCount === 1 && total >= 7) {
+        var masters = [0];
+        for (var i = 6; i < total; i++) {
+            masters.push(i);
+        }
+        return { masters: masters, stack: [1, 2, 3, 4, 5] };
+    }
+    var m = clamp(baseMasterCount, 1, total);
+    var ms = [];
+    var ss = [];
+    for (var j = 0; j < m; j++) ms.push(j);
+    for (var k = m; k < total; k++) ss.push(k);
+    return { masters: ms, stack: ss };
+}
+
+function splitPair(area, gap, splitTopBottom, ratio) {
+    var r = isFinite(ratio) ? clamp(ratio, MIN_SPLIT_RATIO, MAX_SPLIT_RATIO) : 0.5;
+    if (splitTopBottom) {
+        var effGap = clamp(Math.max(0, gap), 0, Math.max(0, area.height - 2));
+        var avail = Math.max(2, area.height - effGap);
+        var firstH = clamp(Math.round(avail * r), 1, avail - 1);
+        var secondH = Math.max(1, avail - firstH);
+        return [
+            { x: area.x, y: area.y, width: area.width, height: firstH },
+            { x: area.x, y: area.y + firstH + effGap, width: area.width, height: secondH }
+        ];
+    } else {
+        var effGapX = clamp(Math.max(0, gap), 0, Math.max(0, area.width - 2));
+        var availX = Math.max(2, area.width - effGapX);
+        var firstW = clamp(Math.round(availX * r), 1, availX - 1);
+        var secondW = Math.max(1, availX - firstW);
+        return [
+            { x: area.x, y: area.y, width: firstW, height: area.height },
+            { x: area.x + firstW + effGapX, y: area.y, width: secondW, height: area.height }
+        ];
+    }
+}
+
+function splitBalanced(area, count, gap, splitTopBottom, out) {
+    if (count <= 0) return;
+    if (count === 1) {
+        out.push(area);
+        return;
+    }
+    var mid = Math.floor(count / 2);
+    var ratio = mid / count;
+    var pair = splitPair(area, gap, splitTopBottom, ratio);
+    splitBalanced(pair[0], mid, gap, !splitTopBottom, out);
+    splitBalanced(pair[1], count - mid, gap, !splitTopBottom, out);
+}
+
+function splitDwindle(area, count, gap, splitTopBottom, splits, out) {
+    if (count <= 0) return;
+    if (count === 1) {
+        out.push(area);
+        return;
+    }
+    var ratio = (splits && splits.length > 0 && isFinite(splits[0])) ? splits[0] : 0.5;
+    var pair = splitPair(area, gap, splitTopBottom, ratio);
+    out.push(pair[0]);
+    var nextSplits = (splits && splits.length > 1) ? splits.slice(1) : [];
+    splitDwindle(pair[1], count - 1, gap, !splitTopBottom, nextSplits, out);
+}
+
+function computeTesseraLayout(workArea, count, params) {
+    if (count <= 0 || workArea.width <= 0 || workArea.height <= 0) {
+        return [];
+    }
+    var inner = Math.max(0, Math.round(params.innerGap || 0));
+    var outer = Math.max(0, Math.round(params.outerGap || 0));
+    var usable = insetRect(workArea, outer);
+
+    if (params.monocle || count === 1) {
+        var mono = [];
+        for (var m = 0; m < count; m++) {
+            mono.push({ x: usable.x, y: usable.y, width: usable.width, height: usable.height });
+        }
+        return mono;
+    }
+
+    var orientation = params.orientation || "MasterLeft";
+    var ratio = isFinite(params.masterRatio)
+        ? clamp(params.masterRatio, MIN_MASTER_RATIO, MAX_MASTER_RATIO)
+        : 0.55;
+    var part = partitionMasterStack(params.masterCount || 1, count);
+
+    var splitTopBottom = (orientation === "MasterLeft" || orientation === "MasterRight");
+    var masterArea, stackArea;
+
+    if (part.stack.length === 0) {
+        var allRects = [];
+        splitDwindle(usable, count, inner, splitTopBottom, [], allRects);
+        return allRects;
+    }
+
+    var primaryPair;
+    if (orientation === "MasterLeft") {
+        primaryPair = splitPair(usable, inner, false, ratio);
+        masterArea = primaryPair[0];
+        stackArea = primaryPair[1];
+    } else if (orientation === "MasterRight") {
+        primaryPair = splitPair(usable, inner, false, 1.0 - ratio);
+        stackArea = primaryPair[0];
+        masterArea = primaryPair[1];
+    } else if (orientation === "MasterTop") {
+        primaryPair = splitPair(usable, inner, true, ratio);
+        masterArea = primaryPair[0];
+        stackArea = primaryPair[1];
+    } else {
+        primaryPair = splitPair(usable, inner, true, 1.0 - ratio);
+        stackArea = primaryPair[0];
+        masterArea = primaryPair[1];
+    }
+
+    var masterRects = [];
+    if (part.masters.length >= 3 && (params.masterCount || 1) === 1) {
+        // Keep hero Master (W1) at 50%; balance overflow windows (W6, W7, W8, ...) fairly.
+        var mPair = splitPair(masterArea, inner, splitTopBottom, 0.5);
+        masterRects.push(mPair[0]);
+        splitBalanced(mPair[1], part.masters.length - 1, inner, !splitTopBottom, masterRects);
+    } else {
+        splitDwindle(masterArea, part.masters.length, inner, splitTopBottom, [], masterRects);
+    }
+
+    var stackRects = [];
+    if (part.stack.length === 5) {
+        // Symmetric 5-window stack: W2 top/leading, below it [W3 / W6] | [W4 / W5]
+        var sSplits = params.stackSplits || [];
+        var r0 = (sSplits.length > 0 && isFinite(sSplits[0])) ? sSplits[0] : 0.5;
+        var r1 = (sSplits.length > 1 && isFinite(sSplits[1])) ? sSplits[1] : 0.5;
+        var r2 = (sSplits.length > 2 && isFinite(sSplits[2])) ? sSplits[2] : 0.5;
+        var outerS = splitPair(stackArea, inner, splitTopBottom, r0);
+        var colsS = splitPair(outerS[1], inner, !splitTopBottom, r1);
+        var colA = splitPair(colsS[0], inner, splitTopBottom, 0.5);
+        var colB = splitPair(colsS[1], inner, splitTopBottom, r2);
+        stackRects = [outerS[0], colA[0], colB[0], colB[1], colA[1]];
+    } else {
+        splitDwindle(stackArea, part.stack.length, inner, splitTopBottom, params.stackSplits || [], stackRects);
+    }
+
+    var out = new Array(count);
+    for (var i = 0; i < part.masters.length; i++) {
+        out[part.masters[i]] = masterRects[i];
+    }
+    for (var j = 0; j < part.stack.length; j++) {
+        out[part.stack[j]] = stackRects[j];
+    }
+    return out;
+}
+
+function intervalOverlap(a0, a1, b0, b1) {
+    return Math.max(0, Math.min(a1, b1) - Math.max(a0, b0));
+}
+
+function findNeighborIndex(rects, fromIdx, dir) {
+    if (fromIdx < 0 || fromIdx >= rects.length) return -1;
+    var src = rects[fromIdx];
+    var sx = src.x * 2 + src.width;
+    var sy = src.y * 2 + src.height;
+    var bestIdx = -1;
+    var bestScore = null;
+
+    for (var i = 0; i < rects.length; i++) {
+        if (i === fromIdx) continue;
+        var c = rects[i];
+        var cx = c.x * 2 + c.width;
+        var cy = c.y * 2 + c.height;
+        var inDir = false, pGap = 0, pDist = 0, sOverlap = 0, sDist = 0;
+
+        if (dir === "left") {
+            inDir = cx < sx;
+            pGap = Math.max(0, src.x - (c.x + c.width));
+            pDist = sx - cx;
+            sOverlap = intervalOverlap(src.y, src.y + src.height, c.y, c.y + c.height);
+            sDist = Math.abs(sy - cy);
+        } else if (dir === "right") {
+            inDir = cx > sx;
+            pGap = Math.max(0, c.x - (src.x + src.width));
+            pDist = cx - sx;
+            sOverlap = intervalOverlap(src.y, src.y + src.height, c.y, c.y + c.height);
+            sDist = Math.abs(sy - cy);
+        } else if (dir === "up") {
+            inDir = cy < sy;
+            pGap = Math.max(0, src.y - (c.y + c.height));
+            pDist = sy - cy;
+            sOverlap = intervalOverlap(src.x, src.x + src.width, c.x, c.x + c.width);
+            sDist = Math.abs(sx - cx);
+        } else if (dir === "down") {
+            inDir = cy > sy;
+            pGap = Math.max(0, c.y - (src.y + src.height));
+            pDist = cy - sy;
+            sOverlap = intervalOverlap(src.x, src.x + src.width, c.x, c.x + c.width);
+            sDist = Math.abs(sx - cx);
+        }
+
+        if (!inDir) continue;
+        var score = [sOverlap <= 0 ? 1 : 0, pGap, sDist, pDist];
+        if (bestScore === null || compareScores(score, bestScore) < 0) {
+            bestScore = score;
+            bestIdx = i;
+        }
+    }
+    return bestIdx;
+}
+
+function compareScores(a, b) {
+    for (var i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return a[i] - b[i];
+    }
+    return 0;
+}
+
+// =========================================================================
+// KWin 6 Runtime (skipped automatically when loaded under Node.js for tests)
+// =========================================================================
+if (typeof workspace !== "undefined") {
+    (function () {
+        var config = {
+            innerGap: readConfig("innerGap", 8),
+            outerGap: readConfig("outerGap", 8),
+            masterRatio: clamp(readConfig("masterRatioPercent", 55) / 100.0, MIN_MASTER_RATIO, MAX_MASTER_RATIO),
+            resizeStep: clamp(readConfig("resizeStepPercent", 2.5) / 100.0, 0.01, 0.40),
+            ignoreClasses: String(readConfig("ignoreClasses", "plasmashell,krunner,kscreenlocker_greet,org.kde.polkit-kde-authentication-agent-1,yakuake"))
+                .split(",")
+                .map(function (s) { return s.trim().toLowerCase(); })
+                .filter(function (s) { return s.length > 0; })
+        };
+
+        var paused = false;
+        var floatingIds = {};
+        var workspaceStates = {}; // key: outputName + "|" + desktopId
+        var knownWindows = [];    // ordered list of KWin Window objects
+
+        function winId(w) {
+            return String(w.internalId);
+        }
+
+        function wsKey(output, desktop) {
+            var outName = output ? String(output.name) : "default";
+            var deskId = desktop ? String(desktop.id) : "default";
+            return outName + "|" + deskId;
+        }
+
+        function getState(output, desktop) {
+            var key = wsKey(output, desktop);
+            if (!workspaceStates[key]) {
+                workspaceStates[key] = {
+                    orientationIdx: 0,
+                    monocle: false,
+                    masterRatio: config.masterRatio,
+                    masterCount: 1,
+                    dragSplitMaster: false,
+                    stackSplits: []
+                };
+            }
+            return workspaceStates[key];
+        }
+
+        function isManageable(w) {
+            if (!w || !w.normalWindow) return false;
+            if (w.specialWindow || w.popupWindow || w.dialog || w.splash || w.utility) return false;
+            if (w.dock || w.desktopWindow || w.toolbar || w.notification || w.criticalNotification) return false;
+            if (w.minimized || w.fullScreen || !w.moveable || !w.resizeable) return false;
+            var cls = String(w.resourceClass || "").toLowerCase();
+            if (cls && config.ignoreClasses.indexOf(cls) !== -1) return false;
+            return true;
+        }
+
+        function isOnDesktop(w, desktop) {
+            if (w.onAllDesktops) return true;
+            if (!desktop || !w.desktops) return false;
+            for (var i = 0; i < w.desktops.length; i++) {
+                if (w.desktops[i] && w.desktops[i].id === desktop.id) return true;
+            }
+            return false;
+        }
+
+        function tiledWindowsFor(output, desktop) {
+            var out = [];
+            for (var i = 0; i < knownWindows.length; i++) {
+                var w = knownWindows[i];
+                if (!isManageable(w)) continue;
+                if (floatingIds[winId(w)]) continue;
+                if (output && w.output && w.output.name !== output.name) continue;
+                if (!isOnDesktop(w, desktop)) continue;
+                out.push(w);
+            }
+            return out;
+        }
+
+        function tileOutput(output, desktop) {
+            if (paused || !output || !desktop) return;
+            var wins = tiledWindowsFor(output, desktop);
+            if (wins.length === 0) return;
+            var st = getState(output, desktop);
+            var area = workspace.clientArea(KWin.MaximizeArea, output, desktop);
+            var rects = computeTesseraLayout(
+                { x: area.x, y: area.y, width: area.width, height: area.height },
+                wins.length,
+                {
+                    innerGap: config.innerGap,
+                    outerGap: config.outerGap,
+                    masterRatio: st.masterRatio,
+                    masterCount: st.masterCount,
+                    orientation: ORIENTATIONS[st.orientationIdx],
+                    monocle: st.monocle,
+                    stackSplits: st.stackSplits
+                }
+            );
+            for (var i = 0; i < wins.length; i++) {
+                var w = wins[i];
+                var r = rects[i];
+                if (typeof w.setMaximize === "function") {
+                    w.setMaximize(false, false);
+                }
+                w.frameGeometry = {
+                    x: Math.round(r.x),
+                    y: Math.round(r.y),
+                    width: Math.round(r.width),
+                    height: Math.round(r.height)
+                };
+            }
+        }
+
+        function tileActive() {
+            tileOutput(workspace.activeScreen, workspace.currentDesktop);
+        }
+
+        function tileAllScreens() {
+            var screens = workspace.screens || [workspace.activeScreen];
+            var desktop = workspace.currentDesktop;
+            for (var i = 0; i < screens.length; i++) {
+                tileOutput(screens[i], desktop);
+            }
+        }
+
+        function registerWindow(w) {
+            if (!w) return;
+            var id = winId(w);
+            for (var i = 0; i < knownWindows.length; i++) {
+                if (winId(knownWindows[i]) === id) return;
+            }
+            knownWindows.push(w);
+            if (w.minimizedChanged) {
+                w.minimizedChanged.connect(function () { tileOutput(w.output, workspace.currentDesktop); });
+            }
+            if (w.fullScreenChanged) {
+                w.fullScreenChanged.connect(function () { tileOutput(w.output, workspace.currentDesktop); });
+            }
+            if (w.outputChanged) {
+                w.outputChanged.connect(function () { tileAllScreens(); });
+            }
+            if (w.interactiveMoveResizeFinished) {
+                w.interactiveMoveResizeFinished.connect(function () {
+                    handleMoveResizeEnd(w);
+                });
+            }
+        }
+
+        function unregisterWindow(w) {
+            if (!w) return;
+            var id = winId(w);
+            delete floatingIds[id];
+            knownWindows = knownWindows.filter(function (x) { return winId(x) !== id; });
+            var st = getState(w.output, workspace.currentDesktop);
+            var remaining = tiledWindowsFor(w.output, workspace.currentDesktop).length;
+            if (st.dragSplitMaster && remaining <= 2) {
+                st.masterCount = 1;
+                st.dragSplitMaster = false;
+            }
+            tileOutput(w.output, workspace.currentDesktop);
+        }
+
+        function handleMoveResizeEnd(w) {
+            if (paused || !isManageable(w) || floatingIds[winId(w)]) return;
+            var output = w.output || workspace.activeScreen;
+            var desktop = workspace.currentDesktop;
+            var wins = tiledWindowsFor(output, desktop);
+            if (wins.length < 2) {
+                tileOutput(output, desktop);
+                return;
+            }
+            var st = getState(output, desktop);
+            var area = workspace.clientArea(KWin.MaximizeArea, output, desktop);
+            var params = {
+                innerGap: config.innerGap,
+                outerGap: config.outerGap,
+                masterRatio: st.masterRatio,
+                masterCount: st.masterCount,
+                orientation: ORIENTATIONS[st.orientationIdx],
+                monocle: st.monocle,
+                stackSplits: st.stackSplits
+            };
+            var rects = computeTesseraLayout(
+                { x: area.x, y: area.y, width: area.width, height: area.height },
+                wins.length,
+                params
+            );
+            var idx = -1;
+            var id = winId(w);
+            for (var i = 0; i < wins.length; i++) {
+                if (winId(wins[i]) === id) { idx = i; break; }
+            }
+            if (idx === -1) return;
+
+            var oldR = rects[idx];
+            var cur = w.frameGeometry;
+            var dw = Math.abs(cur.width - oldR.width);
+            var dh = Math.abs(cur.height - oldR.height);
+
+            // Resize: update masterRatio if the shared Master/Stack edge moved
+            if (dw >= 3 || dh >= 3) {
+                var usable = insetRect(area, config.outerGap);
+                var orient = ORIENTATIONS[st.orientationIdx];
+                var part = partitionMasterStack(st.masterCount, wins.length);
+                var isMaster = part.masters.indexOf(idx) !== -1;
+                if (part.stack.length > 0) {
+                    var availP = (orient === "MasterLeft" || orient === "MasterRight")
+                        ? Math.max(2, usable.width - config.innerGap)
+                        : Math.max(2, usable.height - config.innerGap);
+                    var actP = (orient === "MasterLeft" || orient === "MasterRight") ? cur.width : cur.height;
+                    var newMasterPx = isMaster ? actP : (availP - actP);
+                    st.masterRatio = clamp(newMasterPx / availP, MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+                }
+                tileOutput(output, desktop);
+                return;
+            }
+
+            // Drag-and-drop reposition onto another window (or split Master top/bottom 30%)
+            var cursor = workspace.cursorPos || { x: cur.x + cur.width / 2, y: cur.y + cur.height / 2 };
+            for (var j = 0; j < wins.length; j++) {
+                if (j === idx) continue;
+                var tr = rects[j];
+                if (cursor.x >= tr.x && cursor.x < tr.x + tr.width && cursor.y >= tr.y && cursor.y < tr.y + tr.height) {
+                    var posA = knownWindows.indexOf(w);
+                    var posB = knownWindows.indexOf(wins[j]);
+                    var orientDrop = ORIENTATIONS[st.orientationIdx];
+                    var partDrop = partitionMasterStack(st.masterCount, wins.length);
+                    if (wins.length >= 3 && partDrop.masters.length === 1 && j === 0 && idx >= 1) {
+                        var rel = (orientDrop === "MasterLeft" || orientDrop === "MasterRight")
+                            ? (cursor.y - tr.y) : (cursor.x - tr.x);
+                        var span = (orientDrop === "MasterLeft" || orientDrop === "MasterRight")
+                            ? tr.height : tr.width;
+                        var zone = span * 0.3;
+                        if (rel >= span - zone) {
+                            knownWindows.splice(posA, 1);
+                            knownWindows.splice(posB + (posA < posB ? 0 : 1), 0, w);
+                            st.masterCount = 2;
+                            st.dragSplitMaster = true;
+                            tileOutput(output, desktop);
+                            return;
+                        }
+                    }
+                    if (posA !== -1 && posB !== -1) {
+                        var tmp = knownWindows[posA];
+                        knownWindows[posA] = knownWindows[posB];
+                        knownWindows[posB] = tmp;
+                    }
+                    break;
+                }
+            }
+            tileOutput(output, desktop);
+        }
+
+        function focusOrMove(dir, isMove) {
+            if (paused) return;
+            var active = workspace.activeWindow;
+            if (!active || !isManageable(active)) return;
+            var output = active.output || workspace.activeScreen;
+            var desktop = workspace.currentDesktop;
+            var wins = tiledWindowsFor(output, desktop);
+            if (wins.length < 2) return;
+
+            var st = getState(output, desktop);
+            var idx = -1;
+            var aid = winId(active);
+            for (var i = 0; i < wins.length; i++) {
+                if (winId(wins[i]) === aid) { idx = i; break; }
+            }
+            if (idx === -1) return;
+
+            var targetIdx = -1;
+            if (st.monocle) {
+                var step = (dir === "right" || dir === "down") ? 1 : -1;
+                targetIdx = (idx + step + wins.length) % wins.length;
+            } else {
+                var area = workspace.clientArea(KWin.MaximizeArea, output, desktop);
+                var rects = computeTesseraLayout(
+                    { x: area.x, y: area.y, width: area.width, height: area.height },
+                    wins.length,
+                    {
+                        innerGap: config.innerGap,
+                        outerGap: config.outerGap,
+                        masterRatio: st.masterRatio,
+                        masterCount: st.masterCount,
+                        orientation: ORIENTATIONS[st.orientationIdx],
+                        monocle: false,
+                        stackSplits: st.stackSplits
+                    }
+                );
+                targetIdx = findNeighborIndex(rects, idx, dir);
+            }
+            if (targetIdx === -1) return;
+
+            if (isMove) {
+                var posA = knownWindows.indexOf(wins[idx]);
+                var posB = knownWindows.indexOf(wins[targetIdx]);
+                if (posA !== -1 && posB !== -1) {
+                    var tmp = knownWindows[posA];
+                    knownWindows[posA] = knownWindows[posB];
+                    knownWindows[posB] = tmp;
+                }
+                tileOutput(output, desktop);
+                workspace.activeWindow = active;
+            } else {
+                workspace.activeWindow = wins[targetIdx];
+            }
+        }
+
+        function swapWithMaster() {
+            if (paused) return;
+            var active = workspace.activeWindow;
+            if (!active || !isManageable(active)) return;
+            var output = active.output || workspace.activeScreen;
+            var wins = tiledWindowsFor(output, workspace.currentDesktop);
+            if (wins.length < 2) return;
+            var idx = wins.indexOf(active);
+            var target = (idx === 0) ? wins[1] : wins[0];
+            var posA = knownWindows.indexOf(active);
+            var posB = knownWindows.indexOf(target);
+            if (posA !== -1 && posB !== -1) {
+                var tmp = knownWindows[posA];
+                knownWindows[posA] = knownWindows[posB];
+                knownWindows[posB] = tmp;
+                tileOutput(output, workspace.currentDesktop);
+                workspace.activeWindow = active;
+            }
+        }
+
+        // Initial enumeration
+        var initial = workspace.windowList();
+        for (var i = 0; i < initial.length; i++) {
+            registerWindow(initial[i]);
+        }
+        tileAllScreens();
+
+        // Event hooks
+        workspace.windowAdded.connect(function (w) {
+            registerWindow(w);
+            tileOutput(w.output || workspace.activeScreen, workspace.currentDesktop);
+        });
+        workspace.windowRemoved.connect(unregisterWindow);
+        workspace.currentDesktopChanged.connect(tileAllScreens);
+        if (workspace.virtualScreenGeometryChanged) {
+            workspace.virtualScreenGeometryChanged.connect(tileAllScreens);
+        }
+
+        // Shortcuts (configurable in System Settings -> Shortcuts -> KWin)
+        registerShortcut("Tessera: Focus Left", "Tessera: Focus left window", "Alt+H", function () { focusOrMove("left", false); });
+        registerShortcut("Tessera: Focus Down", "Tessera: Focus lower window", "Alt+J", function () { focusOrMove("down", false); });
+        registerShortcut("Tessera: Focus Up", "Tessera: Focus upper window", "Alt+K", function () { focusOrMove("up", false); });
+        registerShortcut("Tessera: Focus Right", "Tessera: Focus right window", "Alt+L", function () { focusOrMove("right", false); });
+
+        registerShortcut("Tessera: Move Left", "Tessera: Swap with left window", "Alt+Shift+H", function () { focusOrMove("left", true); });
+        registerShortcut("Tessera: Move Down", "Tessera: Swap with lower window", "Alt+Shift+J", function () { focusOrMove("down", true); });
+        registerShortcut("Tessera: Move Up", "Tessera: Swap with upper window", "Alt+Shift+K", function () { focusOrMove("up", true); });
+        registerShortcut("Tessera: Move Right", "Tessera: Swap with right window", "Alt+Shift+L", function () { focusOrMove("right", true); });
+
+        registerShortcut("Tessera: Swap with Master", "Tessera: Swap focused window with Master", "Alt+Return", swapWithMaster);
+        registerShortcut("Tessera: Rotate Layout", "Tessera: Rotate Master-Stack 90° clockwise", "Alt+R", function () {
+            if (paused) return;
+            var st = getState(workspace.activeScreen, workspace.currentDesktop);
+            st.orientationIdx = (st.orientationIdx + 1) % ORIENTATIONS.length;
+            tileActive();
+        });
+        registerShortcut("Tessera: Toggle Monocle", "Tessera: Toggle Monocle mode", "Alt+M", function () {
+            if (paused) return;
+            var st = getState(workspace.activeScreen, workspace.currentDesktop);
+            st.monocle = !st.monocle;
+            tileActive();
+        });
+        registerShortcut("Tessera: Shrink Master", "Tessera: Shrink Master area", "Alt+.", function () {
+            if (paused) return;
+            var st = getState(workspace.activeScreen, workspace.currentDesktop);
+            st.masterRatio = clamp(st.masterRatio - config.resizeStep, MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+            tileActive();
+        });
+        registerShortcut("Tessera: Grow Master", "Tessera: Grow Master area", "Alt+-", function () {
+            if (paused) return;
+            var st = getState(workspace.activeScreen, workspace.currentDesktop);
+            st.masterRatio = clamp(st.masterRatio + config.resizeStep, MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+            tileActive();
+        });
+        registerShortcut("Tessera: Toggle Floating", "Tessera: Toggle floating for focused window", "Alt+Shift+F", function () {
+            var w = workspace.activeWindow;
+            if (!w || !isManageable(w)) return;
+            var id = winId(w);
+            if (floatingIds[id]) {
+                delete floatingIds[id];
+            } else {
+                floatingIds[id] = true;
+            }
+            tileOutput(w.output, workspace.currentDesktop);
+        });
+        registerShortcut("Tessera: Toggle Pause", "Tessera: Pause or resume tiling", "Alt+Shift+P", function () {
+            paused = !paused;
+            if (!paused) tileAllScreens();
+        });
+        registerShortcut("Tessera: Retile Active Screen", "Tessera: Re-apply layout on active screen", "Alt+Shift+R", function () {
+            tileAllScreens();
+        });
+    })();
+}
+
+// CommonJS export for automated unit tests (Node.js)
+if (typeof module !== "undefined" && module.exports) {
+    module.exports = {
+        partitionMasterStack: partitionMasterStack,
+        computeTesseraLayout: computeTesseraLayout,
+        findNeighborIndex: findNeighborIndex,
+        ORIENTATIONS: ORIENTATIONS
+    };
+}

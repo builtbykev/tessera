@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0 http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+    <kcfgfile name=""/>
+    <group name="">
+        <entry name="innerGap" type="Int">
+            <default>8</default>
+        </entry>
+        <entry name="outerGap" type="Int">
+            <default>8</default>
+        </entry>
+        <entry name="masterRatioPercent" type="Int">
+            <default>55</default>
+        </entry>
+        <entry name="resizeStepPercent" type="Double">
+            <default>2.5</default>
+        </entry>
+        <entry name="ignoreClasses" type="String">
+            <default>plasmashell,krunner,kscreenlocker_greet,org.kde.polkit-kde-authentication-agent-1,yakuake</default>
+        </entry>
+    </group>
+</kcfg>

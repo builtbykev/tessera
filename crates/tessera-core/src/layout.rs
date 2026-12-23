@@ -71,10 +71,10 @@ pub fn compute_layout_weighted(
 /// Partitions window indices into `(master_indices, stack_indices)` for a workspace.
 ///
 /// With the default `base_master_count == 1`:
-/// - 1..=5 windows: `[0]` is Master, `[1..]` dwindles in Stack (so 5 splits 4 horizontally).
-/// - 6+ windows: **no existing window jumps sides!** Index `5` (6th window) splits Master
-///   horizontally, and indices `6+` (7th, 8th, 9th, ...) dwindle the lower half of Master so
-///   every tile stays readable.
+/// - 1..=6 windows: `[0]` is Master, `[1..]` fills Stack (`W5` splits `W4`; `W6` splits `W3`
+///   horizontally to complete a symmetric 2x2 grid below `W2`).
+/// - 7+ windows: **no existing window jumps sides!** Index `6` (7th window) splits Master
+///   horizontally, and indices `7+` balance fairly inside the second half of Master.
 ///
 /// When the user explicitly sets `base_master_count >= 2` (YAML or mouse drag-split), the first
 /// `base_master_count` windows occupy Master contiguously.
@@ -85,12 +85,12 @@ pub(crate) fn partition_master_stack(
     if total_windows == 0 {
         return (Vec::new(), Vec::new());
     }
-    if base_master_count == 1 && total_windows >= 6 {
-        let mut masters = vec![0, 5];
-        let stack = vec![1, 2, 3, 4];
+    if base_master_count == 1 && total_windows >= 7 {
+        let mut masters = vec![0];
         for idx in 6..total_windows {
             masters.push(idx);
         }
+        let stack = vec![1, 2, 3, 4, 5];
         return (masters, stack);
     }
     let m = base_master_count.clamp(1, total_windows);
@@ -213,24 +213,20 @@ pub(crate) fn compute_layout_with_splits(
     let (master_area, stack_area) =
         split_master_stack(usable, ratio, inner, params.orientation, m_min_p, s_min_p);
 
-    let mut master_rects = Vec::with_capacity(master_indices.len());
-    split_dwindle_stack(
+    let master_rects = layout_master_region(
         master_area,
         inner,
         split_top_bottom,
-        &[],
+        params.master_count,
         &master_min_vec,
-        &mut master_rects,
     );
 
-    let mut stack_rects = Vec::with_capacity(stack_indices.len());
-    split_dwindle_stack(
+    let stack_rects = layout_stack_region(
         stack_area,
         inner,
         split_top_bottom,
         stack_splits,
         &stack_min_vec,
-        &mut stack_rects,
     );
 
     // Emit placements in the original `windows` slice order so callers can index by `windows`.
@@ -252,6 +248,162 @@ pub(crate) fn compute_layout_with_splits(
             id: windows[idx],
             rect,
         };
+    }
+    out
+}
+
+fn split_ratio_or_half(splits: &[f32], idx: usize) -> f32 {
+    splits
+        .get(idx)
+        .copied()
+        .filter(|r| r.is_finite())
+        .map_or(0.5, |r| {
+            r.clamp(MIN_STACK_SPLIT_RATIO, MAX_STACK_SPLIT_RATIO)
+        })
+}
+
+fn layout_stack_region(
+    stack_area: Rect,
+    inner: i32,
+    split_top_bottom: bool,
+    stack_splits: &[f32],
+    stack_min_vec: &[MinSize],
+) -> Vec<Rect> {
+    if stack_min_vec.len() == 5 {
+        // Special symmetric 5-window stack: W2 top/leading, below it a clean 2x2 grid:
+        // [W3 / W6] on the left and [W4 / W5] on the right (W6 splits W3 horizontally!).
+        let tail_min = subtree_min_size_balanced(&stack_min_vec[1..], inner, !split_top_bottom);
+        let r0 = split_ratio_or_half(stack_splits, 0);
+        let r1 = split_ratio_or_half(stack_splits, 1);
+        let r2 = split_ratio_or_half(stack_splits, 2);
+        let (outer_pair, col_a, col_b) = if split_top_bottom {
+            let p = split_vertical(
+                stack_area,
+                2,
+                inner,
+                &[r0, 1.0 - r0],
+                &[stack_min_vec[0].height, tail_min.height],
+            );
+            let cols = split_horizontal(
+                p[1],
+                2,
+                inner,
+                &[r1, 1.0 - r1],
+                &[
+                    stack_min_vec[1].width.max(stack_min_vec[4].width),
+                    stack_min_vec[2].width.max(stack_min_vec[3].width),
+                ],
+            );
+            let left = split_vertical(
+                cols[0],
+                2,
+                inner,
+                &[0.5, 0.5],
+                &[stack_min_vec[1].height, stack_min_vec[4].height],
+            );
+            let right = split_vertical(
+                cols[1],
+                2,
+                inner,
+                &[r2, 1.0 - r2],
+                &[stack_min_vec[2].height, stack_min_vec[3].height],
+            );
+            (p, left, right)
+        } else {
+            let p = split_horizontal(
+                stack_area,
+                2,
+                inner,
+                &[r0, 1.0 - r0],
+                &[stack_min_vec[0].width, tail_min.width],
+            );
+            let rows = split_vertical(
+                p[1],
+                2,
+                inner,
+                &[r1, 1.0 - r1],
+                &[
+                    stack_min_vec[1].height.max(stack_min_vec[4].height),
+                    stack_min_vec[2].height.max(stack_min_vec[3].height),
+                ],
+            );
+            let top = split_horizontal(
+                rows[0],
+                2,
+                inner,
+                &[0.5, 0.5],
+                &[stack_min_vec[1].width, stack_min_vec[4].width],
+            );
+            let bot = split_horizontal(
+                rows[1],
+                2,
+                inner,
+                &[r2, 1.0 - r2],
+                &[stack_min_vec[2].width, stack_min_vec[3].width],
+            );
+            (p, top, bot)
+        };
+        return vec![outer_pair[0], col_a[0], col_b[0], col_b[1], col_a[1]];
+    }
+
+    let mut out = Vec::with_capacity(stack_min_vec.len());
+    split_dwindle_stack(
+        stack_area,
+        inner,
+        split_top_bottom,
+        stack_splits,
+        stack_min_vec,
+        &mut out,
+    );
+    out
+}
+
+fn layout_master_region(
+    master_area: Rect,
+    inner: i32,
+    split_top_bottom: bool,
+    base_master_count: usize,
+    master_min_vec: &[MinSize],
+) -> Vec<Rect> {
+    let mut out = Vec::with_capacity(master_min_vec.len());
+    if master_min_vec.len() >= 3 && base_master_count == 1 {
+        // Keep the original hero Master (index 0) at 50%, and balance all overflow windows
+        // (`W6, W7, W8, ...`) fairly inside the second half so no tile shrinks into crumbs.
+        let tail_min = subtree_min_size_balanced(&master_min_vec[1..], inner, !split_top_bottom);
+        let pair = if split_top_bottom {
+            split_vertical(
+                master_area,
+                2,
+                inner,
+                &[0.5, 0.5],
+                &[master_min_vec[0].height, tail_min.height],
+            )
+        } else {
+            split_horizontal(
+                master_area,
+                2,
+                inner,
+                &[0.5, 0.5],
+                &[master_min_vec[0].width, tail_min.width],
+            )
+        };
+        out.push(pair[0]);
+        split_balanced(
+            pair[1],
+            inner,
+            !split_top_bottom,
+            &master_min_vec[1..],
+            &mut out,
+        );
+    } else {
+        split_dwindle_stack(
+            master_area,
+            inner,
+            split_top_bottom,
+            &[],
+            master_min_vec,
+            &mut out,
+        );
     }
     out
 }
@@ -489,6 +641,69 @@ fn subtree_min_size(min_sizes: &[MinSize], gap: i32, split_top_bottom: bool) -> 
                     height: first.height.max(tail.height),
                 }
             }
+        }
+    }
+}
+
+/// Recursively estimates the minimum bounding box for a fairly balanced (`half = len / 2`) subtree.
+fn subtree_min_size_balanced(min_sizes: &[MinSize], gap: i32, split_top_bottom: bool) -> MinSize {
+    match min_sizes {
+        [] => MinSize::default(),
+        [only] => *only,
+        _ => {
+            let mid = min_sizes.len() / 2;
+            let a = subtree_min_size_balanced(&min_sizes[..mid], gap, !split_top_bottom);
+            let b = subtree_min_size_balanced(&min_sizes[mid..], gap, !split_top_bottom);
+            let add_gap = |x: i32, y: i32| {
+                if x > 0 && y > 0 {
+                    x.saturating_add(y).saturating_add(gap.max(0))
+                } else {
+                    x.max(y)
+                }
+            };
+            if split_top_bottom {
+                MinSize {
+                    width: a.width.max(b.width),
+                    height: add_gap(a.height, b.height),
+                }
+            } else {
+                MinSize {
+                    width: add_gap(a.width, b.width),
+                    height: a.height.max(b.height),
+                }
+            }
+        }
+    }
+}
+
+/// Fairly partitions `area` among all windows (`mid = len / 2`) alternating split direction,
+/// so 4+ overflow windows form an even 2x2 / 2x3 grid instead of spiraling into tiny crumbs.
+fn split_balanced(
+    area: Rect,
+    gap: i32,
+    split_top_bottom: bool,
+    min_sizes: &[MinSize],
+    out: &mut Vec<Rect>,
+) {
+    match min_sizes {
+        [] => {}
+        [_only] => out.push(area),
+        _ => {
+            let mid = min_sizes.len() / 2;
+            let left_mins = &min_sizes[..mid];
+            let right_mins = &min_sizes[mid..];
+            let a_min = subtree_min_size_balanced(left_mins, gap, !split_top_bottom);
+            let b_min = subtree_min_size_balanced(right_mins, gap, !split_top_bottom);
+            let total = min_sizes.len() as f32;
+            let weights = [mid as f32 / total, (min_sizes.len() - mid) as f32 / total];
+
+            let pair = if split_top_bottom {
+                split_vertical(area, 2, gap, &weights, &[a_min.height, b_min.height])
+            } else {
+                split_horizontal(area, 2, gap, &weights, &[a_min.width, b_min.width])
+            };
+            split_balanced(pair[0], gap, !split_top_bottom, left_mins, out);
+            split_balanced(pair[1], gap, !split_top_bottom, right_mins, out);
         }
     }
 }
@@ -856,7 +1071,7 @@ mod tests {
     }
 
     #[test]
-    fn dwindle_stack_auto_splits_master_at_six_without_moving_existing_windows() {
+    fn dwindle_stack_auto_splits_master_at_seven_and_balances_cleanly() {
         let params = LayoutParams::default();
         let ids5 = [
             WindowId(1),
@@ -868,7 +1083,7 @@ mod tests {
         let out5 = compute_layout(SCREEN, &ids5, params);
         assert_eq!(out5.len(), 5);
         assert_no_overlaps_and_in_bounds(SCREEN, &out5);
-        // At 5 windows, Master (W1) is still full height; W5 splits W4 horizontally on the right.
+        // At 5 windows: Master full height; W5 splits W4 horizontally on the bottom-right.
         assert_eq!(out5[0].rect.height, 1024);
         assert!(out5[4].rect.y > out5[3].rect.y);
         assert_eq!(out5[4].rect.x, out5[3].rect.x);
@@ -884,36 +1099,33 @@ mod tests {
         let out6 = compute_layout(SCREEN, &ids6, params);
         assert_eq!(out6.len(), 6);
         assert_no_overlaps_and_in_bounds(SCREEN, &out6);
-        // Existing stack windows W2..W5 stay in their EXACT same slots when W6 arrives!
+        // At 6 windows: Master STILL full height; W6 splits W3 horizontally to complete 2x2 grid!
+        assert_eq!(out6[0].rect.height, 1024);
         assert_eq!(out6[1].rect, out5[1].rect);
-        assert_eq!(out6[2].rect, out5[2].rect);
         assert_eq!(out6[3].rect, out5[3].rect);
         assert_eq!(out6[4].rect, out5[4].rect);
-        // W6 splits Master (W1) horizontally directly underneath W1 on the left!
-        assert_eq!(out6[5].rect.x, out6[0].rect.x);
-        assert_eq!(out6[5].rect.width, out6[0].rect.width);
-        assert_eq!(out6[5].rect.y, out6[0].rect.bottom() + params.inner_gap);
+        assert_eq!(out6[5].rect.x, out6[2].rect.x);
+        assert_eq!(out6[5].rect.width, out6[2].rect.width);
+        assert_eq!(out6[5].rect.y, out6[2].rect.bottom() + params.inner_gap);
 
-        let ids8 = [
-            WindowId(1),
-            WindowId(2),
-            WindowId(3),
-            WindowId(4),
-            WindowId(5),
-            WindowId(6),
-            WindowId(7),
-            WindowId(8),
-        ];
-        let out8 = compute_layout(SCREEN, &ids8, params);
-        assert_eq!(out8.len(), 8);
-        assert_no_overlaps_and_in_bounds(SCREEN, &out8);
-        // Right stack W2..W5 untouched; left lower master dwindles: W6 left of (W7 / W8)
-        assert_eq!(out8[1].rect, out5[1].rect);
-        assert!(out8[6].rect.x > out8[5].rect.x);
-        assert_eq!(out8[6].rect.y, out8[5].rect.y);
-        assert!(out8[7].rect.y > out8[6].rect.y);
-        assert_eq!(out8[7].rect.x, out8[6].rect.x);
-        assert_eq!(effective_master_count(1, 8), 4);
+        let ids7: Vec<WindowId> = (1..=7).map(WindowId).collect();
+        let out7 = compute_layout(SCREEN, &ids7, params);
+        assert_no_overlaps_and_in_bounds(SCREEN, &out7);
+        // At 7 windows: W7 splits Master (W1) horizontally without moving W2..W6!
+        for i in 1..6 {
+            assert_eq!(out7[i].rect, out6[i].rect);
+        }
+        assert_eq!(out7[6].rect.x, out7[0].rect.x);
+        assert_eq!(out7[6].rect.y, out7[0].rect.bottom() + params.inner_gap);
+
+        // At 10 windows: bottom-left balances fairly (W7/W8 left, W9/W10 right)
+        let ids10: Vec<WindowId> = (1..=10).map(WindowId).collect();
+        let out10 = compute_layout(SCREEN, &ids10, params);
+        assert_no_overlaps_and_in_bounds(SCREEN, &out10);
+        assert!((out10[6].rect.width - out10[8].rect.width).abs() <= 2);
+        assert!((out10[6].rect.height - out10[7].rect.height).abs() <= 2);
+        assert!((out10[6].rect.height - out10[9].rect.height).abs() <= 2);
+        assert_eq!(effective_master_count(1, 10), 5);
     }
 
     #[test]
