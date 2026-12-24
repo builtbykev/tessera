@@ -41,19 +41,32 @@ export default class TesseraExtension extends Extension {
         this._winSignals = new Map();
         this._minSizes = new Map();
         this._grabStart = new Map();
+        this._maskedActors = new Map();
         this._firstFrameSeen = new WeakSet();
         this._idleIds = new Set();
         this._timeoutIds = new Set();
 
         this._connect(global.display, 'window-created', (_d, win) => {
             this._trackWindow(win);
+            this._preTileWindow(win);
             this._scheduleSettle(win);
+        });
+        this._connect(global.window_group, 'child-added', (_group, actor) => {
+            const win = actor?.get_meta_window?.();
+            if (win && !this._paused && this._isManageable(win) && !this._floating.has(win.get_id())) {
+                if (typeof Main.wm.skipNextEffect === 'function')
+                    Main.wm.skipNextEffect(actor);
+            }
         });
         this._connect(global.window_manager, 'map', (_wm, actor) => {
             const win = actor?.get_meta_window?.();
             if (win) {
                 this._trackWindow(win);
                 this._watchFirstFrame(win, actor);
+                if (!this._paused && this._isManageable(win) && !this._floating.has(win.get_id())) {
+                    this._maskActor(actor);
+                    this._tileWindowTarget(win, false);
+                }
                 this._scheduleSettle(win);
             }
         });
@@ -120,6 +133,8 @@ export default class TesseraExtension extends Extension {
     }
 
     disable() {
+        for (const actor of Array.from(this._maskedActors.keys()))
+            this._unmaskActor(actor);
         for (const id of this._idleIds)
             GLib.Source.remove(id);
         this._idleIds.clear();
@@ -202,6 +217,66 @@ export default class TesseraExtension extends Extension {
         this._winSignals.delete(win);
     }
 
+    _maskActor(actor) {
+        if (!actor || this._maskedActors.has(actor))
+            return;
+        // Do not call remove_all_transitions(): wm._mapWindow relies on its completion callback.
+        // skipNextEffect() in child-added suppresses the pop-in animation cleanly instead.
+        actor.set_opacity?.(0);
+        const timerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 180, () => {
+            this._timeoutIds.delete(timerId);
+            this._unmaskActor(actor);
+            return GLib.SOURCE_REMOVE;
+        });
+        this._timeoutIds.add(timerId);
+        this._maskedActors.set(actor, timerId);
+    }
+
+    _unmaskActor(actor) {
+        const timerId = this._maskedActors.get(actor);
+        if (timerId === undefined)
+            return;
+        this._maskedActors.delete(actor);
+        if (this._timeoutIds.has(timerId)) {
+            this._timeoutIds.delete(timerId);
+            GLib.Source.remove(timerId);
+        }
+        try {
+            actor.set_opacity?.(255);
+        } catch (_e) {
+            // Actor may already be disposed.
+        }
+    }
+
+    _preTileWindow(win) {
+        if (this._paused || !win || !this._isManageable(win) || this._floating.has(win.get_id()))
+            return;
+        try {
+            const ws = win.get_workspace() ?? global.workspace_manager.get_active_workspace();
+            let monIdx = win.get_monitor();
+            if (monIdx < 0)
+                monIdx = global.display.get_current_monitor();
+            if (!ws || monIdx < 0)
+                return;
+            const wins = this._tiledWindowsFor(ws, monIdx);
+            if (!wins.includes(win))
+                wins.push(win);
+            const st = this._stateFor(ws.index(), monIdx);
+            const {area, outer, rects} = this._computeRects(ws, monIdx, wins, st);
+            const idx = wins.indexOf(win);
+            if (idx === -1)
+                return;
+            const r = rects[idx];
+            win.move_resize_frame(false, r.x, r.y, r.width, r.height);
+            const after = win.get_frame_rect();
+            const fit = fitRectInArea(r, after, area, outer);
+            if (Math.abs(after.x - fit.x) >= 2 || Math.abs(after.y - fit.y) >= 2)
+                win.move_frame(false, fit.x, fit.y);
+        } catch (_e) {
+            // Window may not be fully initialized yet; map handler retries.
+        }
+    }
+
     _watchFirstFrame(win, actor) {
         if (!win || !actor || this._firstFrameSeen.has(actor))
             return;
@@ -216,7 +291,8 @@ export default class TesseraExtension extends Extension {
                 }
                 id = 0;
             }
-            this._scheduleTile(() => this._tileWindowTarget(win, false));
+            this._tileWindowTarget(win, false);
+            this._unmaskActor(actor);
             this._scheduleDelayedTile(150, () => this._tileWindowTarget(win, true));
         });
         const list = this._winSignals.get(win) ?? [];
@@ -234,6 +310,9 @@ export default class TesseraExtension extends Extension {
 
         this._connectWin(win, win, 'unmanaged', () => {
             const winId = win.get_id();
+            const winActor = win.get_compositor_private?.();
+            if (winActor)
+                this._unmaskActor(winActor);
             this._disconnectWin(win);
             this._order = this._order.filter(w => w !== win);
             this._floating.delete(winId);
