@@ -263,6 +263,11 @@ impl TesseraEngine {
         self.windows.contains_key(&id)
     }
 
+    /// Returns `true` if `id` is currently hidden by Tessera (O(1), allocation-free).
+    pub fn is_window_hidden(&self, id: WindowId) -> bool {
+        self.windows.get(&id).is_some_and(|w| w.hidden)
+    }
+
     /// Returns `true` if `id` was auto-floated via `floating_hint` (eligible for promotion if
     /// the app later adds a resizable window frame, e.g., browser startup splash windows).
     pub fn is_auto_floated(&self, id: WindowId) -> bool {
@@ -871,25 +876,151 @@ impl TesseraEngine {
             }
         }
 
-        // 2. Secondary-axis resize (independent split nodes inside the dwindle stack)
+        // 2. Secondary-axis resize (independent split nodes inside the stack)
         if let Some(stack_idx) = stack_pos {
-            if stack_indices.len() >= 2
-                && self.apply_dwindle_stack_mouse_resize(
-                    ws_idx,
-                    orientation,
-                    inner,
-                    &old_placements,
-                    &stack_indices,
-                    stack_idx,
-                    old_rect,
-                    actual,
-                )
-            {
-                did_resize = true;
-            }
+            did_resize |= self.apply_stack_mouse_resize(
+                ws_idx,
+                orientation,
+                inner,
+                &old_placements,
+                &stack_indices,
+                stack_idx,
+                old_rect,
+                actual,
+            );
         }
 
         did_resize
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_stack_mouse_resize(
+        &mut self,
+        ws_idx: usize,
+        orientation: Orientation,
+        inner: i32,
+        old_placements: &[WindowPlacement],
+        stack_indices: &[usize],
+        stack_idx: usize,
+        old_rect: Rect,
+        actual: Rect,
+    ) -> bool {
+        if stack_indices.len() == 5 {
+            self.apply_symmetric_5_stack_mouse_resize(
+                ws_idx,
+                orientation,
+                inner,
+                old_placements,
+                stack_indices,
+                stack_idx,
+                old_rect,
+                actual,
+            )
+        } else if stack_indices.len() >= 2 {
+            self.apply_dwindle_stack_mouse_resize(
+                ws_idx,
+                orientation,
+                inner,
+                old_placements,
+                stack_indices,
+                stack_idx,
+                old_rect,
+                actual,
+            )
+        } else {
+            false
+        }
+    }
+
+    fn update_stack_split(
+        &mut self,
+        ws_idx: usize,
+        split_idx: usize,
+        deltas: (i32, i32),
+        avail: i32,
+        axis_tb: bool,
+        from_len: Option<i32>,
+    ) -> bool {
+        let (delta, len_delta) = deltas;
+        if delta.abs() < MOUSE_RESIZE_THRESHOLD_PX || len_delta.abs() < MOUSE_RESIZE_THRESHOLD_PX {
+            return false;
+        }
+        self.clear_workspace_axis_min_sizes(ws_idx, !axis_tb);
+        self.workspaces[ws_idx].ensure_stack_splits();
+        let ratio = if let Some(len) = from_len {
+            (len as f32) / (avail as f32)
+        } else {
+            self.workspaces[ws_idx].stack_splits[split_idx] - (delta as f32) / (avail as f32)
+        };
+        if !ratio.is_finite() {
+            return false;
+        }
+        self.workspaces[ws_idx].stack_splits[split_idx] =
+            ratio.clamp(MIN_STACK_SPLIT_RATIO, MAX_STACK_SPLIT_RATIO);
+        true
+    }
+
+    /// Handles border resizes inside the symmetric 5-window stack (`[W2 / ([W3/W6] | [W4/W5])]`).
+    /// Split slots: `0` = outer `W2` vs 2x2 grid, `1` = leading col vs trailing col,
+    /// `2` = trailing col `W4` vs `W5`, `3` = leading col `W3` vs `W6`.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_symmetric_5_stack_mouse_resize(
+        &mut self,
+        ws_idx: usize,
+        orientation: Orientation,
+        inner: i32,
+        old_placements: &[WindowPlacement],
+        stack_indices: &[usize],
+        stack_idx: usize,
+        old_rect: Rect,
+        actual: Rect,
+    ) -> bool {
+        let tb = matches!(
+            orientation,
+            Orientation::MasterLeft | Orientation::MasterRight
+        );
+        let rect_of = |s: usize| old_placements.get(stack_indices[s]).map(|p| p.rect);
+        let (Some(r0), Some(r1), Some(r2), Some(r3), Some(r4)) =
+            (rect_of(0), rect_of(1), rect_of(2), rect_of(3), rect_of(4))
+        else {
+            return false;
+        };
+        let mut changed = false;
+        let full_main = rect_group_span(&[r0, r1, r2, r3, r4], tb, inner);
+        let grid_cross = rect_group_span(&[r1, r2, r3, r4], !tb, inner);
+        let leading_col_main = rect_group_span(&[r1, r4], tb, inner);
+        let trailing_col_main = rect_group_span(&[r2, r3], tb, inner);
+        let act_main = if tb { actual.height } else { actual.width };
+        let act_cross = if tb { actual.width } else { actual.height };
+
+        // Outer split 0 (`W2` vs 2x2 grid)
+        if matches!(stack_idx, 0..=2) {
+            let trailing = stack_idx == 0;
+            let d = rect_edge_delta(old_rect, actual, tb, trailing);
+            let len = trailing.then_some(act_main);
+            changed |= self.update_stack_split(ws_idx, 0, d, full_main, tb, len);
+        }
+        // Cross split 1 (`colA [W3/W6]` vs `colB [W4/W5]`)
+        if matches!(stack_idx, 1..=4) {
+            let trailing = stack_idx == 1 || stack_idx == 4;
+            let d = rect_edge_delta(old_rect, actual, !tb, trailing);
+            let len = trailing.then_some(act_cross);
+            changed |= self.update_stack_split(ws_idx, 1, d, grid_cross, !tb, len);
+        }
+        // Column splits 2 (`W4/W5`) and 3 (`W3/W6`)
+        let col_spec = match stack_idx {
+            1 => Some((3, true, leading_col_main)),
+            4 => Some((3, false, leading_col_main)),
+            2 => Some((2, true, trailing_col_main)),
+            3 => Some((2, false, trailing_col_main)),
+            _ => None,
+        };
+        if let Some((split_idx, trailing, avail)) = col_spec {
+            let d = rect_edge_delta(old_rect, actual, tb, trailing);
+            let len = trailing.then_some(act_main);
+            changed |= self.update_stack_split(ws_idx, split_idx, d, avail, tb, len);
+        }
+        changed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1713,6 +1844,43 @@ impl TesseraEngine {
         if !placements.is_empty() {
             cmds.push(PlatformCommand::ApplyLayout(placements));
         }
+    }
+}
+
+fn rect_group_span(rects: &[Rect], along_tb: bool, inner: i32) -> i32 {
+    let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+    for r in rects {
+        let (s, e) = if along_tb {
+            (r.y, r.bottom())
+        } else {
+            (r.x, r.right())
+        };
+        lo = lo.min(s);
+        hi = hi.max(e);
+    }
+    (hi - lo - inner).max(2)
+}
+
+const fn rect_edge_delta(
+    old_rect: Rect,
+    actual: Rect,
+    along_tb: bool,
+    trailing: bool,
+) -> (i32, i32) {
+    if along_tb {
+        let d = if trailing {
+            actual.bottom() - old_rect.bottom()
+        } else {
+            old_rect.y - actual.y
+        };
+        (d, actual.height - old_rect.height)
+    } else {
+        let d = if trailing {
+            actual.right() - old_rect.right()
+        } else {
+            old_rect.x - actual.x
+        };
+        (d, actual.width - old_rect.width)
     }
 }
 
@@ -2931,5 +3099,34 @@ mod tests {
         assert_eq!(after.len(), 2);
         assert_eq!(after[0].rect.x, after[1].rect.x);
         assert!(after[1].rect.y > after[0].rect.y);
+    }
+
+    #[test]
+    fn usecase_symmetric_six_window_grid_resizes_independently() {
+        let mut engine = TesseraEngine::new(
+            vec![mon(1, 0, 0, 1920, 1040, true)],
+            &default_workspaces(),
+            EngineConfig::default(),
+        );
+        let mut init_cmds = Vec::new();
+        for id in 1..=6 {
+            init_cmds = engine.add_window(&win(id, "term.exe", 1));
+        }
+        let init = extract_placements(&init_cmds);
+        // W1 = master, W2 = stack[0] top, W3 = stack[1] bot-left-top, W4 = stack[2] bot-right-top,
+        // W5 = stack[3] bot-right-bot, W6 = stack[4] bot-left-bot.
+        let orig_w3 = init[2].rect;
+        let orig_w4 = init[3].rect;
+        let orig_w5 = init[4].rect;
+        let orig_w6 = init[5].rect;
+
+        // Drag W3's bottom border 80px downward -> W6 shrinks, right column (W4/W5) stays unchanged!
+        let taller_w3 = Rect::new(orig_w3.x, orig_w3.y, orig_w3.width, orig_w3.height + 80);
+        let cmds = engine.on_window_move_size_end(WindowId(3), MonitorId(1), Some(taller_w3), None);
+        let after = extract_placements(&cmds);
+        assert!((after[2].rect.height - (orig_w3.height + 80)).abs() <= 2);
+        assert!((after[5].rect.height - (orig_w6.height - 80)).abs() <= 2);
+        assert_eq!(after[3].rect, orig_w4);
+        assert_eq!(after[4].rect, orig_w5);
     }
 }

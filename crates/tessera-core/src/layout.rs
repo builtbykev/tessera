@@ -276,6 +276,7 @@ fn layout_stack_region(
         let r0 = split_ratio_or_half(stack_splits, 0);
         let r1 = split_ratio_or_half(stack_splits, 1);
         let r2 = split_ratio_or_half(stack_splits, 2);
+        let r3 = split_ratio_or_half(stack_splits, 3);
         let (outer_pair, col_a, col_b) = if split_top_bottom {
             let p = split_vertical(
                 stack_area,
@@ -298,7 +299,7 @@ fn layout_stack_region(
                 cols[0],
                 2,
                 inner,
-                &[0.5, 0.5],
+                &[r3, 1.0 - r3],
                 &[stack_min_vec[1].height, stack_min_vec[4].height],
             );
             let right = split_vertical(
@@ -331,7 +332,7 @@ fn layout_stack_region(
                 rows[0],
                 2,
                 inner,
-                &[0.5, 0.5],
+                &[r3, 1.0 - r3],
                 &[stack_min_vec[1].width, stack_min_vec[4].width],
             );
             let bot = split_horizontal(

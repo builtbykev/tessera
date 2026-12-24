@@ -16,6 +16,7 @@ use crate::{AutostartStatus, PlatformError};
 
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const VALUE_NAME: &str = "Tessera";
+const MAX_AUTOSTART_BYTES: u32 = 4096;
 
 struct HkeyGuard(HKEY);
 
@@ -71,7 +72,7 @@ pub(crate) fn install_and_enable_autostart(
         }
         if let Some(e) = last_err {
             return Err(PlatformError::Win32 {
-                operation: "copy(tessera.exe -> LocalAppData)",
+                operation: "copy(tessera.exe -> install_dir)",
                 detail: e.to_string(),
             });
         }
@@ -245,6 +246,13 @@ pub(crate) fn autostart_status() -> Result<AutostartStatus, PlatformError> {
         return Err(PlatformError::Win32 {
             operation: "RegQueryValueExW(size)",
             detail: format!("{size_res:?}"),
+        });
+    }
+
+    if byte_len > MAX_AUTOSTART_BYTES {
+        return Err(PlatformError::Win32 {
+            operation: "RegQueryValueExW(size)",
+            detail: format!("unexpectedly large value ({byte_len} bytes)"),
         });
     }
 

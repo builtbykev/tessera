@@ -1,41 +1,43 @@
 # Tessera
 
-A lightweight Master-Stack and Monocle tiling window manager for Windows 10/11, written in Rust.
+A lightweight Master-Stack, Dwindle, and Monocle tiling window manager for Windows and Linux.
 
 [![CI](https://github.com/builtbykev/tessera/actions/workflows/ci.yml/badge.svg)](https://github.com/builtbykev/tessera/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D6.svg)](#installation)
+[![Platform: Windows & Linux](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20KDE%206%20%7C%20GNOME%2045+-0078D6.svg)](#installation)
 [![Built with Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
 
-Declarative YAML config, no open ports, no global keyboard hooks, and crash-safe window recovery.
+Declarative config, no open ports, no global keyboard hooks, and crash-safe window recovery.
 
 ## Why Tessera?
 
-Most Windows tiling managers trade simplicity or security for extra features. Tessera keeps things minimal:
+Most tiling window managers trade simplicity or security for extra features. Tessera keeps things minimal:
 
-| Area | Typical Windows TWM | Tessera |
+| Area | Typical TWM | Tessera |
 | :--- | :--- | :--- |
-| Hotkeys | Global `WH_KEYBOARD_LL` hook (sees every keystroke) | Native `RegisterHotKey` (normal typing and passwords never touch Tessera) |
+| Hotkeys | Global keyboard hook (sees every keystroke) | Native `RegisterHotKey` on Windows; compositor shortcuts on Linux |
 | Network / IPC | Local WebSocket or HTTP server | None. 100% offline, zero open ports |
-| Config | Allows `shell-exec` commands in YAML | Passive YAML only (`deny_unknown_fields`, 64 KiB limit, no command execution) |
-| Privileges | Often needs Admin or UIPI workarounds | Standard user only (ignores elevated windows) |
+| Config | Allows `shell-exec` commands in config | Passive config only (`deny_unknown_fields`, 64 KiB cap, no command execution) |
+| Privileges | Often needs Admin/root or UIPI workarounds | Standard user only (ignores elevated windows) |
 | Memory safety | FFI mixed with layout logic | `#![forbid(unsafe_code)]` in `core` and `config`; `unsafe` isolated in `tessera-win32` |
 | Recovery | Crashes can leave windows hidden | Atomic `state.json` journal, panic hook, and `tessera restore` |
-| Footprint | Status bars, WebViews, animations | Event-driven, 0% idle CPU, single standalone ~700 KB `.exe` |
+| Footprint | Status bars, WebViews, animations | Event-driven, 0% idle CPU, standalone ~700 KB `.exe` (Windows) & native compositor scripts (Linux) |
 
 ## Installation
 
+### Windows 10/11
+
 No installer or runtime dependencies required (statically linked):
 
-1. Download `tessera.exe` from [Releases](https://github.com/builtbykev/tessera/releases). You can verify the file against `SHA256SUMS.txt`.
-2. Double-click `tessera.exe`. It runs in the background with no console window and writes a default config to:
+1. Download `tessera.exe` from [Releases](https://github.com/builtbykev/tessera/releases) (verify with `SHA256SUMS.txt`).
+2. Double-click `tessera.exe`. It runs silently in the background and creates:
    ```text
    %USERPROFILE%\.tessera\config.yaml
    ```
-3. *(Optional)* To start with Windows, right-click the tray icon and select **Autostart with Windows** (or run `.\tessera.exe autostart enable`). Tessera copies itself to `%USERPROFILE%\.tessera\tessera.exe` and registers that path under `HKCU\...\Run`, so you can delete the copy from `Downloads`.
-4. **Updating:** Download the new `tessera.exe` and launch it. It stops the older running instance, updates the autostart binary if enabled, and keeps your `config.yaml`. Use **Reset Config to Default** from the tray menu if you want fresh defaults (backs up your old file to `.bak`).
+3. *(Optional)* Right-click the tray icon → **Autostart with Windows** (or run `.\tessera.exe autostart enable`). Tessera copies itself to `%USERPROFILE%\.tessera\tessera.exe` and registers `HKCU\...\Run`.
+4. **Updating:** Launch the new `tessera.exe`. It replaces the older instance cleanly and keeps your `config.yaml`. Use **Reset Config to Default** from the tray menu to regenerate defaults (saves a `.bak`).
 
-Tip: Disabling **Animation effects** in Windows Settings (*Accessibility → Visual effects*) removes the fade/zoom animation when new windows tile.
+Tip: Disabling **Animation effects** in Windows Settings (*Accessibility → Visual effects*) removes fade/zoom transitions when windows tile.
 
 ### KDE Plasma 6 (Linux Wayland & X11)
 
@@ -71,25 +73,23 @@ Log out/in on Wayland and enable **Tessera** in the *Extensions* app (see [integ
 ## Features
 
 **Layout**
-- Master-Stack with a **symmetric dwindle stack**: windows 1–6 keep Master full height (`W5` splits `W4`, `W6` splits `W3` into a clean 2x2 grid); from window 7 onward Master splits horizontally and balances overflow tiles fairly without moving existing windows. Resize via keyboard (`Alt+.` / `Alt+-`) or mouse border dragging, and drag a window by its titlebar onto another window to swap — or onto the top/bottom edge of Master to split Master horizontally.
-- **Focused window border (Windows 11):** highlights the active window via native `DWMWA_BORDER_COLOR` (`#F97316` by default; customizable or comment out `focused_border_color` in `config.yaml` to disable). Zero overlays, zero injection, ignored silently on Windows 10.
-- 90° rotation (`Alt+R`): `MasterLeft` -> `MasterTop` -> `MasterRight` -> `MasterBottom`.
-- Monocle mode (`Alt+M`): active window fills the workspace; cycle with `Alt+H/J/K/L`.
-- Geometric focus and swap (`Alt+H/J/K/L`, `Alt+Shift+H/J/K/L`) based on actual window positions.
-- Fixed `inner_gap` and `outer_gap` with DWM drop-shadow compensation (`DWMWA_EXTENDED_FRAME_BOUNDS`).
-- Minimum-size balancing: when apps like Word or PowerPoint enforce a hard Windows minimum size, Tessera does not use DLL injection to shrink them. It borrows spare height or width from flexible neighbors so windows do not overlap into the taskbar.
-- Handles UWP/WinUI apps (Microsoft Store, Settings, Calculator) once they uncloak. Toggle floating on any window with `Alt+Shift+F`.
+- **Master-Stack + Dwindle:** Keeps Master full height up to 6 windows (clean 2×2 grid below `W2`). From window 7 onward, Master splits horizontally and balances overflow tiles without shifting existing windows.
+- **Resize & drag:** Adjust splits with `Alt+.` / `Alt+-` or mouse border dragging; drag a titlebar onto another window to swap, or onto Master's top/bottom edge to split it.
+- **Rotate & Monocle:** 90° clockwise rotation (`Alt+R`) and full-area Monocle mode (`Alt+M`).
+- **Geometric navigation:** `Alt+H/J/K/L` focus and `Alt+Shift+H/J/K/L` swap based on actual screen position; `Alt+Shift+F` toggles floating.
+- **Smart spacing:** Fixed `inner_gap` / `outer_gap`, DWM drop-shadow compensation, and minimum-size balancing (no DLL injection, no taskbar overlap).
+- **Focus border (Windows 11):** Native `DWMWA_BORDER_COLOR` (`#F97316` default; customizable or comment out to disable; ignored on Windows 10).
 
 **Workspaces & Displays**
-- Workspaces `1`-`4` active by default (`5`-`9` included commented out, up to 32 supported). Inactive windows are hidden, or minimized if `hide_method: minimize` is set.
-- Multi-monitor with `PerMonitorV2` DPI scaling and live `WM_DISPLAYCHANGE` handling.
-- Window rules matching process name, class, or title (`ignore`, `float`, `workspace`) using ReDoS-safe wildcards.
+- Workspaces `1`-`4` enabled (`5`-`9` commented out, up to 32 supported) with `hide` or `minimize` mode (Windows).
+- Multi-monitor with `PerMonitorV2` DPI scaling and live display-change handling.
+- App coverage for UWP/WinUI windows on Windows and native Wayland/X11 windows on KDE & GNOME.
+- Window rules by process, class, or title (`ignore`, `float`, `workspace`) using ReDoS-safe wildcards.
 
 **Config & Safety**
-- Hot-reload (`Alt+Shift+R`) with rollback on invalid YAML.
-- Panic hook, shutdown handlers, startup orphan recovery, and `tessera restore`.
-- Seamless handoff when launching a newer `tessera.exe`.
-- Optional `close_window` (`Alt+Q` via `WM_CLOSE`), commented out by default.
+- Hot-reload (`Alt+Shift+R`) with rollback on invalid YAML and seamless updates when launching a newer binary.
+- Panic hook, shutdown handling, orphan recovery, and `tessera restore`.
+- Optional `close_window` (`Alt+Q` via `WM_CLOSE`), disabled by default.
 
 ## Keybindings
 

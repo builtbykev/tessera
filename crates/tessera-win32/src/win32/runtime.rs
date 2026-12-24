@@ -599,7 +599,10 @@ impl RuntimeState {
         if self.config_path.exists() {
             let mut backup = self.config_path.as_os_str().to_os_string();
             backup.push(".bak");
-            let _ = std::fs::copy(&self.config_path, PathBuf::from(backup));
+            if let Err(err) = std::fs::copy(&self.config_path, PathBuf::from(backup)) {
+                eprintln!("[tessera] failed to back up config.yaml before reset: {err}");
+                return;
+            }
         }
         if let Err(err) = std::fs::write(&self.config_path, DEFAULT_CONFIG_YAML) {
             eprintln!("[tessera] failed to reset config.yaml: {err}");
@@ -614,9 +617,13 @@ impl RuntimeState {
             Ok(AutostartStatus::Enabled(_))
         );
         if currently_enabled {
-            let _ = autostart::disable_autostart();
+            if let Err(err) = autostart::disable_autostart() {
+                eprintln!("[tessera] failed to disable autostart: {err}");
+            }
         } else if let Ok(exe) = std::env::current_exe() {
-            let _ = autostart::install_and_enable_autostart(&exe, &self.app_dir);
+            if let Err(err) = autostart::install_and_enable_autostart(&exe, &self.app_dir) {
+                eprintln!("[tessera] failed to enable autostart: {err}");
+            }
         }
     }
 
@@ -673,7 +680,7 @@ impl RuntimeState {
                 if self.is_self_hide_suppressed(id) {
                     return;
                 }
-                if !self.engine.hidden_windows().contains(&id) {
+                if !self.engine.is_window_hidden(id) {
                     let cmds = self.engine.remove_window(id);
                     self.dispatch_platform_commands(cmds);
                 }
@@ -764,7 +771,7 @@ pub(crate) fn run(
     let _instance_guard = SingleInstanceGuard::acquire_or_replace()?;
 
     // If Autostart is active and user launched a freshly downloaded binary (e.g., from Downloads),
-    // automatically refresh `%LOCALAPPDATA%\Tessera\tessera.exe` so the next reboot runs this version.
+    // automatically refresh `~/.tessera/tessera.exe` so the next login runs this version.
     if let Ok(exe) = std::env::current_exe() {
         autostart::sync_autostart_binary_if_enabled(&exe, app_dir);
     }
@@ -1061,7 +1068,14 @@ unsafe extern "system" fn wnd_proc(
             with_runtime(RuntimeState::restore_all_windows);
             LRESULT(1)
         }
-        WM_ENDSESSION | WM_APP_CTRL_QUIT | WM_DESTROY => {
+        WM_ENDSESSION => {
+            // `wParam == 0` means Windows cancelled shutdown/logoff; keep running cleanly.
+            if wparam.0 != 0 {
+                with_runtime(RuntimeState::restore_and_quit);
+            }
+            LRESULT(0)
+        }
+        WM_APP_CTRL_QUIT | WM_DESTROY => {
             with_runtime(RuntimeState::restore_and_quit);
             LRESULT(0)
         }

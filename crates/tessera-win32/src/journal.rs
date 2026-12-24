@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -92,11 +93,12 @@ impl RecoveryJournal {
         Ok(())
     }
 
-    /// Loads any hidden window handles stored in the journal.
+    /// Loads any hidden window handles stored in the journal using a bounded read
+    /// (prevents TOCTOU races and unbounded reads on special files).
     /// Returns an empty list if the file does not exist or is corrupted/oversized.
     pub fn load_hidden(&self) -> Result<Vec<WindowId>, JournalError> {
-        let meta = match fs::metadata(&self.path) {
-            Ok(m) => m,
+        let file = match fs::File::open(&self.path) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(source) => {
                 return Err(JournalError::Io {
@@ -106,14 +108,17 @@ impl RecoveryJournal {
             }
         };
 
-        if meta.len() > MAX_JOURNAL_BYTES {
+        let mut data = Vec::new();
+        file.take(MAX_JOURNAL_BYTES + 1)
+            .read_to_end(&mut data)
+            .map_err(|source| JournalError::Io {
+                path: self.path.display().to_string(),
+                source,
+            })?;
+
+        if (data.len() as u64) > MAX_JOURNAL_BYTES {
             return Ok(Vec::new());
         }
-
-        let data = fs::read(&self.path).map_err(|source| JournalError::Io {
-            path: self.path.display().to_string(),
-            source,
-        })?;
 
         let Ok(state) = serde_json::from_slice::<JournalState>(&data) else {
             return Ok(Vec::new());

@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -214,20 +215,26 @@ pub struct TesseraConfig {
 }
 
 impl TesseraConfig {
-    /// Loads and strictly validates a YAML config from disk with a 64 KiB file-size cap.
+    /// Loads and strictly validates a YAML config from disk with a 64 KiB read cap.
+    /// Reads via a bounded handle to prevent TOCTOU races and unbounded reads on special files.
     pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
-        let meta = fs::metadata(path).map_err(|source| ConfigError::Io {
+        let file = fs::File::open(path).map_err(|source| ConfigError::Io {
             path: path.display().to_string(),
             source,
         })?;
-        let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-        if file_len > MAX_CONFIG_BYTES {
-            return Err(ConfigError::TooLarge { actual: file_len });
+        let mut raw = Vec::new();
+        file.take((MAX_CONFIG_BYTES as u64) + 1)
+            .read_to_end(&mut raw)
+            .map_err(|source| ConfigError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+        if raw.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError::TooLarge { actual: raw.len() });
         }
-
-        let content = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        let content = String::from_utf8(raw).map_err(|e| ConfigError::Io {
             path: path.display().to_string(),
-            source,
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
         })?;
         Self::parse_yaml(&content)
     }
@@ -350,7 +357,7 @@ fn validate_workspaces(raw: &[RawWorkspace]) -> Result<Vec<String>, ConfigError>
     let mut out = Vec::with_capacity(raw.len());
     for ws in raw {
         let name = ws.name.trim();
-        if name.is_empty() || name.len() > 32 {
+        if name.is_empty() || name.chars().count() > 32 {
             return Err(ConfigError::Validation(format!(
                 "workspace name `{}` must be 1..=32 characters",
                 ws.name

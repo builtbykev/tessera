@@ -526,10 +526,22 @@ export default class TesseraExtension extends Extension {
             const part = partitionMasterStack(st.masterCount, wins.length);
             const isMaster = part.masters.includes(idx);
             if (part.stack.length > 0) {
-                const availP = orient === 'MasterLeft' || orient === 'MasterRight'
+                const isHoriz = orient === 'MasterLeft' || orient === 'MasterRight';
+                for (const w of wins) {
+                    const prev = this._minSizes.get(w.get_id());
+                    if (!prev)
+                        continue;
+                    if (isHoriz)
+                        prev.w = 0;
+                    else
+                        prev.h = 0;
+                    if (prev.w === 0 && prev.h === 0)
+                        this._minSizes.delete(w.get_id());
+                }
+                const availP = isHoriz
                     ? Math.max(2, usable.width - inner)
                     : Math.max(2, usable.height - inner);
-                const actP = orient === 'MasterLeft' || orient === 'MasterRight' ? cur.width : cur.height;
+                const actP = isHoriz ? cur.width : cur.height;
                 const newMasterPx = isMaster ? actP : availP - actP;
                 st.masterRatio = clamp(newMasterPx / availP, MIN_MASTER_RATIO, MAX_MASTER_RATIO);
             }
@@ -624,6 +636,8 @@ export default class TesseraExtension extends Extension {
     }
 
     _rotateLayout() {
+        if (this._paused)
+            return;
         const ws = global.workspace_manager.get_active_workspace();
         const monIdx = global.display.get_current_monitor();
         const st = this._stateFor(ws.index(), monIdx);
@@ -632,6 +646,8 @@ export default class TesseraExtension extends Extension {
     }
 
     _toggleMonocle() {
+        if (this._paused)
+            return;
         const ws = global.workspace_manager.get_active_workspace();
         const monIdx = global.display.get_current_monitor();
         const st = this._stateFor(ws.index(), monIdx);
@@ -640,6 +656,8 @@ export default class TesseraExtension extends Extension {
     }
 
     _resizeMaster(sign) {
+        if (this._paused)
+            return;
         const ws = global.workspace_manager.get_active_workspace();
         const monIdx = global.display.get_current_monitor();
         const st = this._stateFor(ws.index(), monIdx);
