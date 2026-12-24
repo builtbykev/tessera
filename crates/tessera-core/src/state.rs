@@ -916,19 +916,18 @@ impl TesseraEngine {
                 old_rect,
                 actual,
             )
-        } else if stack_indices.len() >= 2 {
-            self.apply_dwindle_stack_mouse_resize(
-                ws_idx,
-                orientation,
-                inner,
-                old_placements,
-                stack_indices,
-                stack_idx,
-                old_rect,
-                actual,
-            )
         } else {
-            false
+            stack_indices.len() >= 2
+                && self.apply_dwindle_stack_mouse_resize(
+                    ws_idx,
+                    orientation,
+                    inner,
+                    old_placements,
+                    stack_indices,
+                    stack_idx,
+                    old_rect,
+                    actual,
+                )
         }
     }
 
