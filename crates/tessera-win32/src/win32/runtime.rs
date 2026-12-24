@@ -631,7 +631,7 @@ impl RuntimeState {
         let dir = self
             .config_path
             .parent()
-            .map_or_else(|| self.app_dir.as_path(), |p| p);
+            .map_or(self.app_dir.as_path(), |p| p);
         autostart::open_folder_in_explorer(hwnd, dir);
     }
 
