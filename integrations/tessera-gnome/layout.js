@@ -25,6 +25,101 @@ export function insetRect(rect, gap) {
     };
 }
 
+export function fitRectInArea(target, actual, workArea, outerGap) {
+    const usable = insetRect(workArea, outerGap);
+    const w = Math.max(1, actual?.width ?? target.width);
+    const h = Math.max(1, actual?.height ?? target.height);
+    const maxX = Math.max(usable.x, usable.x + usable.width - w);
+    const maxY = Math.max(usable.y, usable.y + usable.height - h);
+    return {
+        x: clamp(target.x, usable.x, maxX),
+        y: clamp(target.y, usable.y, maxY),
+    };
+}
+
+function groupMinPrimary(indices, sizeOf, gap, splitTopBottom, isHorizontal, balanced) {
+    if (indices.length === 0)
+        return 0;
+    if (indices.length === 1)
+        return sizeOf(indices[0]);
+    const sameAxis = splitTopBottom !== isHorizontal;
+    if (balanced) {
+        const mid = Math.floor(indices.length / 2);
+        const a = groupMinPrimary(indices.slice(0, mid), sizeOf, gap, !splitTopBottom, isHorizontal, true);
+        const b = groupMinPrimary(indices.slice(mid), sizeOf, gap, !splitTopBottom, isHorizontal, true);
+        return sameAxis ? (a + (a > 0 && b > 0 ? gap : 0) + b) : Math.max(a, b);
+    }
+    const first = sizeOf(indices[0]);
+    const rest = groupMinPrimary(indices.slice(1), sizeOf, gap, !splitTopBottom, isHorizontal, false);
+    return sameAxis ? (first + (first > 0 && rest > 0 ? gap : 0) + rest) : Math.max(first, rest);
+}
+
+export function adjustMasterRatioForMinSizes(usable, innerGap, orientation, masterRatio, count, minSizes, masterCount = 1) {
+    if (count < 2 || !minSizes || minSizes.length === 0)
+        return masterRatio;
+    const part = partitionMasterStack(masterCount, count);
+    if (part.stack.length === 0)
+        return masterRatio;
+
+    const isHorizontal = orientation === 'MasterLeft' || orientation === 'MasterRight';
+    const gap = Math.max(0, Math.round(innerGap));
+    const avail = Math.max(2, (isHorizontal ? usable.width : usable.height) - gap);
+    const splitTopBottom = isHorizontal;
+    const sizeOf = idx => {
+        const s = minSizes[idx];
+        if (!s)
+            return 0;
+        const v = isHorizontal ? s.w : s.h;
+        return Number.isFinite(v) && v > 0 ? Math.round(v) : 0;
+    };
+
+    let masterMin = 0;
+    if (part.masters.length >= 3 && masterCount === 1) {
+        const hero = sizeOf(part.masters[0]);
+        const tail = groupMinPrimary(part.masters.slice(1), sizeOf, gap, !splitTopBottom, isHorizontal, true);
+        masterMin = Math.max(hero, tail);
+    } else {
+        masterMin = groupMinPrimary(part.masters, sizeOf, gap, splitTopBottom, isHorizontal, false);
+    }
+
+    let stackMin = 0;
+    if (part.stack.length === 5) {
+        const s0 = sizeOf(part.stack[0]);
+        const colA = Math.max(sizeOf(part.stack[1]), sizeOf(part.stack[4]));
+        const colB = Math.max(sizeOf(part.stack[2]), sizeOf(part.stack[3]));
+        const row1 = colA + (colA > 0 && colB > 0 ? gap : 0) + colB;
+        stackMin = Math.max(s0, row1);
+    } else {
+        stackMin = groupMinPrimary(part.stack, sizeOf, gap, splitTopBottom, isHorizontal, false);
+    }
+
+    if (masterMin === 0 && stackMin === 0)
+        return masterRatio;
+
+    const curRatio = Number.isFinite(masterRatio)
+        ? clamp(masterRatio, MIN_MASTER_RATIO, MAX_MASTER_RATIO)
+        : 0.55;
+    let newMasterPx = avail * curRatio;
+    const curStackPx = avail - newMasterPx;
+
+    if (masterMin + stackMin > avail) {
+        if (masterMin > 0 && stackMin > 0)
+            newMasterPx = avail * (masterMin / (masterMin + stackMin));
+        else if (masterMin > 0)
+            newMasterPx = avail;
+        else
+            newMasterPx = 0;
+    } else if (stackMin > 0 && curStackPx < stackMin) {
+        newMasterPx = avail - stackMin;
+    } else if (masterMin > 0 && newMasterPx < masterMin) {
+        newMasterPx = masterMin;
+    } else {
+        return curRatio;
+    }
+
+    return clamp(newMasterPx / avail, MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+}
+
 export function partitionMasterStack(baseMasterCount, total) {
     if (total <= 0)
         return {masters: [], stack: []};

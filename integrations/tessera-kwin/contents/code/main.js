@@ -293,11 +293,20 @@ if (typeof workspace !== "undefined") {
             return workspaceStates[key];
         }
 
+        function isOnCurrentActivity(w) {
+            if (!w.activities || w.activities.length === 0) return true;
+            var cur = workspace.currentActivity;
+            if (!cur) return true;
+            return w.activities.indexOf(cur) !== -1;
+        }
+
         function isManageable(w) {
-            if (!w || !w.normalWindow) return false;
+            if (!w || w.deleted || !w.normalWindow) return false;
+            if (w.hidden || w.skipTaskbar || w.skipPager || w.skipSwitcher) return false;
             if (w.specialWindow || w.popupWindow || w.dialog || w.splash || w.utility) return false;
             if (w.dock || w.desktopWindow || w.toolbar || w.notification || w.criticalNotification) return false;
             if (w.minimized || w.fullScreen || !w.moveable || !w.resizeable) return false;
+            if (!isOnCurrentActivity(w)) return false;
             var cls = String(w.resourceClass || "").toLowerCase();
             if (cls && config.ignoreClasses.indexOf(cls) !== -1) return false;
             return true;
@@ -313,6 +322,8 @@ if (typeof workspace !== "undefined") {
         }
 
         function tiledWindowsFor(output, desktop) {
+            // Prune any closed/deleted ghost handles left behind before tiling
+            knownWindows = knownWindows.filter(function (x) { return x && !x.deleted; });
             var out = [];
             for (var i = 0; i < knownWindows.length; i++) {
                 var w = knownWindows[i];
@@ -384,6 +395,18 @@ if (typeof workspace !== "undefined") {
             if (w.fullScreenChanged) {
                 w.fullScreenChanged.connect(function () { tileOutput(w.output, workspace.currentDesktop); });
             }
+            if (w.hiddenChanged) {
+                w.hiddenChanged.connect(function () { tileOutput(w.output, workspace.currentDesktop); });
+            }
+            if (w.skipTaskbarChanged) {
+                w.skipTaskbarChanged.connect(function () { tileOutput(w.output, workspace.currentDesktop); });
+            }
+            if (w.desktopsChanged) {
+                w.desktopsChanged.connect(function () { tileAllScreens(); });
+            }
+            if (w.closed) {
+                w.closed.connect(function () { unregisterWindow(w); });
+            }
             if (w.outputChanged) {
                 w.outputChanged.connect(function () { tileAllScreens(); });
             }
@@ -398,7 +421,7 @@ if (typeof workspace !== "undefined") {
             if (!w) return;
             var id = winId(w);
             delete floatingIds[id];
-            knownWindows = knownWindows.filter(function (x) { return winId(x) !== id; });
+            knownWindows = knownWindows.filter(function (x) { return x && !x.deleted && winId(x) !== id; });
             var st = getState(w.output, workspace.currentDesktop);
             var remaining = tiledWindowsFor(w.output, workspace.currentDesktop).length;
             if (st.dragSplitMaster && remaining <= 2) {

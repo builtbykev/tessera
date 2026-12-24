@@ -12,9 +12,11 @@ import {
     MAX_MASTER_RATIO,
     MIN_MASTER_RATIO,
     ORIENTATIONS,
+    adjustMasterRatioForMinSizes,
     clamp,
     computeTesseraLayout,
     findNeighborIndex,
+    fitRectInArea,
     insetRect,
     partitionMasterStack,
 } from './layout.js';
@@ -31,45 +33,55 @@ export default class TesseraExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
         this._paused = false;
+        this._isTiling = false;
         this._floating = new Set();
         this._order = [];
         this._wsState = new Map();
         this._signals = [];
+        this._winSignals = new Map();
+        this._minSizes = new Map();
+        this._grabStart = new Map();
+        this._firstFrameSeen = new WeakSet();
         this._idleIds = new Set();
         this._timeoutIds = new Set();
 
         this._connect(global.display, 'window-created', (_d, win) => {
             this._trackWindow(win);
-            this._scheduleTile(() => this._tileWindowTarget(win));
+            this._scheduleSettle(win);
         });
         this._connect(global.window_manager, 'map', (_wm, actor) => {
             const win = actor?.get_meta_window?.();
             if (win) {
                 this._trackWindow(win);
-                this._scheduleTile(() => this._tileWindowTarget(win));
-                this._scheduleDelayedTile(120, () => this._tileWindowTarget(win));
+                this._watchFirstFrame(win, actor);
+                this._scheduleSettle(win);
             }
         });
         this._connect(global.window_manager, 'destroy', () => {
-            this._scheduleTile(() => this._tileActiveWorkspace());
+            this._scheduleTile(() => this._tileActiveWorkspace(false));
+        });
+        this._connect(global.display, 'grab-op-begin', (_d, win) => {
+            this._onGrabOpBegin(win);
         });
         this._connect(global.display, 'grab-op-end', (_d, win) => {
             this._onGrabOpEnd(win);
         });
         this._connect(global.workspace_manager, 'active-workspace-changed', () => {
-            this._tileActiveWorkspace();
+            this._tileActiveWorkspace(false);
         });
         this._connect(Main.layoutManager, 'monitors-changed', () => {
-            this._tileActiveWorkspace();
+            this._tileActiveWorkspace(false);
         });
         this._connect(this._settings, 'changed', () => {
-            this._tileActiveWorkspace();
+            this._tileActiveWorkspace(false);
         });
 
         for (const actor of global.get_window_actors()) {
             const win = actor.get_meta_window();
-            if (win)
+            if (win) {
                 this._trackWindow(win);
+                this._watchFirstFrame(win, actor);
+            }
         }
 
         const bind = (name, fn) => {
@@ -99,11 +111,12 @@ export default class TesseraExtension extends Extension {
         bind('toggle-pause', () => {
             this._paused = !this._paused;
             if (!this._paused)
-                this._tileActiveWorkspace();
+                this._tileActiveWorkspace(false);
         });
-        bind('retile-workspace', () => this._tileActiveWorkspace());
+        bind('retile-workspace', () => this._tileActiveWorkspace(true));
 
-        this._tileActiveWorkspace();
+        this._tileActiveWorkspace(false);
+        this._scheduleDelayedTile(150, () => this._tileActiveWorkspace(true));
     }
 
     disable() {
@@ -115,12 +128,29 @@ export default class TesseraExtension extends Extension {
         this._timeoutIds.clear();
         for (const name of KEYBINDING_NAMES)
             Main.wm.removeKeybinding(name);
-        for (const [obj, id] of this._signals)
-            obj.disconnect(id);
+        for (const list of this._winSignals.values()) {
+            for (const [obj, id] of list) {
+                try {
+                    obj.disconnect(id);
+                } catch (_e) {
+                    // Actor or window may already be disposed.
+                }
+            }
+        }
+        this._winSignals.clear();
+        for (const [obj, id] of this._signals) {
+            try {
+                obj.disconnect(id);
+            } catch (_e) {
+                // Object may already be disposed.
+            }
+        }
         this._signals = [];
         this._floating.clear();
         this._order = [];
         this._wsState.clear();
+        this._minSizes.clear();
+        this._grabStart.clear();
         this._settings = null;
     }
 
@@ -142,24 +172,80 @@ export default class TesseraExtension extends Extension {
         this._timeoutIds.add(id);
     }
 
+    _scheduleSettle(win) {
+        this._scheduleTile(() => this._tileWindowTarget(win, false));
+        this._scheduleDelayedTile(120, () => this._tileWindowTarget(win, true));
+        this._scheduleDelayedTile(300, () => this._tileWindowTarget(win, true));
+    }
+
     _connect(obj, signal, callback) {
         this._signals.push([obj, obj.connect(signal, callback)]);
+    }
+
+    _connectWin(win, obj, signal, callback) {
+        const list = this._winSignals.get(win) ?? [];
+        list.push([obj, obj.connect(signal, callback)]);
+        this._winSignals.set(win, list);
+    }
+
+    _disconnectWin(win) {
+        const list = this._winSignals.get(win);
+        if (!list)
+            return;
+        for (const [obj, id] of list) {
+            try {
+                obj.disconnect(id);
+            } catch (_e) {
+                // Already disconnected or disposed.
+            }
+        }
+        this._winSignals.delete(win);
+    }
+
+    _watchFirstFrame(win, actor) {
+        if (!win || !actor || this._firstFrameSeen.has(actor))
+            return;
+        this._firstFrameSeen.add(actor);
+        let id = 0;
+        id = actor.connect('first-frame', () => {
+            if (id) {
+                try {
+                    actor.disconnect(id);
+                } catch (_e) {
+                    // Actor may already be disposed.
+                }
+                id = 0;
+            }
+            this._scheduleTile(() => this._tileWindowTarget(win, false));
+            this._scheduleDelayedTile(150, () => this._tileWindowTarget(win, true));
+        });
+        const list = this._winSignals.get(win) ?? [];
+        list.push([actor, id]);
+        this._winSignals.set(win, list);
     }
 
     _trackWindow(win) {
         if (!win || this._order.includes(win))
             return;
         this._order.push(win);
-        this._connect(win, 'unmanaged', () => {
+        const actor = win.get_compositor_private?.();
+        if (actor)
+            this._watchFirstFrame(win, actor);
+
+        this._connectWin(win, win, 'unmanaged', () => {
+            const winId = win.get_id();
+            this._disconnectWin(win);
             this._order = this._order.filter(w => w !== win);
-            this._floating.delete(win.get_id());
-            this._tileActiveWorkspace();
+            this._floating.delete(winId);
+            this._minSizes.delete(winId);
+            this._grabStart.delete(winId);
+            this._tileActiveWorkspace(false);
         });
-        this._connect(win, 'notify::minimized', () => {
-            this._tileWindowTarget(win);
+        this._connectWin(win, win, 'notify::minimized', () => {
+            this._tileWindowTarget(win, false);
         });
-        this._connect(win, 'workspace-changed', () => {
-            this._tileActiveWorkspace();
+        this._connectWin(win, win, 'workspace-changed', () => {
+            this._tileActiveWorkspace(false);
         });
     }
 
@@ -194,6 +280,8 @@ export default class TesseraExtension extends Extension {
         return this._order.filter(w => {
             if (!this._isManageable(w))
                 return false;
+            if (!w.get_compositor_private?.())
+                return false;
             if (this._floating.has(w.get_id()))
                 return false;
             if (w.get_monitor() !== monIdx)
@@ -202,67 +290,147 @@ export default class TesseraExtension extends Extension {
         });
     }
 
-    _tileWindowTarget(win) {
-        if (!win)
-            return;
-        const ws = win.get_workspace() ?? global.workspace_manager.get_active_workspace();
-        this._tileWorkspaceMonitor(ws, win.get_monitor());
-    }
-
-    _tileActiveWorkspace() {
-        const ws = global.workspace_manager.get_active_workspace();
-        const count = Main.layoutManager.monitors.length;
-        for (let m = 0; m < count; m++)
-            this._tileWorkspaceMonitor(ws, m);
-    }
-
-    _tileWorkspaceMonitor(ws, monIdx) {
-        if (this._paused || !ws || monIdx < 0)
-            return;
-        const wins = this._tiledWindowsFor(ws, monIdx);
-        if (wins.length === 0)
-            return;
-        const st = this._stateFor(ws.index(), monIdx);
-        if (st.dragSplitMaster && wins.length <= 2) {
-            st.masterCount = 1;
-            st.dragSplitMaster = false;
-        }
+    _computeRects(ws, monIdx, wins, st) {
         const area = ws.get_work_area_for_monitor(monIdx);
+        const inner = this._settings.get_int('inner-gap');
+        const outer = this._settings.get_int('outer-gap');
+        const orient = ORIENTATIONS[st.orientationIdx];
+        const usable = insetRect(area, outer);
+        const minList = wins.map(w => this._minSizes.get(w.get_id()) ?? {w: 0, h: 0});
+        const effRatio = st.monocle
+            ? st.masterRatio
+            : adjustMasterRatioForMinSizes(
+                usable,
+                inner,
+                orient,
+                st.masterRatio,
+                wins.length,
+                minList,
+                st.masterCount
+            );
         const rects = computeTesseraLayout(
             {x: area.x, y: area.y, width: area.width, height: area.height},
             wins.length,
             {
-                innerGap: this._settings.get_int('inner-gap'),
-                outerGap: this._settings.get_int('outer-gap'),
-                masterRatio: st.masterRatio,
+                innerGap: inner,
+                outerGap: outer,
+                masterRatio: effRatio,
                 masterCount: st.masterCount,
-                orientation: ORIENTATIONS[st.orientationIdx],
+                orientation: orient,
                 monocle: st.monocle,
                 stackSplits: st.stackSplits,
             }
         );
+        return {area, outer, inner, orient, effRatio, rects};
+    }
 
-        for (let i = 0; i < wins.length; i++) {
-            const win = wins[i];
-            const r = rects[i];
-            if (typeof win.is_maximized === 'function') {
-                if (win.is_maximized())
-                    win.unmaximize();
-            } else if (win.get_maximized() !== 0) {
-                win.unmaximize(Meta.MaximizeFlags.BOTH);
+    _tileWindowTarget(win, measureMinSizes = false) {
+        if (!win || !win.get_compositor_private?.())
+            return;
+        const ws = win.get_workspace() ?? global.workspace_manager.get_active_workspace();
+        this._tileWorkspaceMonitor(ws, win.get_monitor(), measureMinSizes);
+    }
+
+    _tileActiveWorkspace(measureMinSizes = false) {
+        const ws = global.workspace_manager.get_active_workspace();
+        const count = Main.layoutManager.monitors.length;
+        for (let m = 0; m < count; m++)
+            this._tileWorkspaceMonitor(ws, m, measureMinSizes);
+    }
+
+    _tileWorkspaceMonitor(ws, monIdx, measureMinSizes = false) {
+        if (this._paused || this._isTiling || !ws || monIdx < 0)
+            return;
+        const wins = this._tiledWindowsFor(ws, monIdx);
+        if (wins.length === 0)
+            return;
+
+        this._isTiling = true;
+        let didUnmaximize = false;
+        let minSizesChanged = false;
+        try {
+            const st = this._stateFor(ws.index(), monIdx);
+            if (st.dragSplitMaster && wins.length <= 2) {
+                st.masterCount = 1;
+                st.dragSplitMaster = false;
             }
-            win.move_resize_frame(true, r.x, r.y, r.width, r.height);
+            const {area, outer, rects} = this._computeRects(ws, monIdx, wins, st);
+
+            for (let i = 0; i < wins.length; i++) {
+                const win = wins[i];
+                const r = rects[i];
+                if (typeof win.is_maximized === 'function') {
+                    if (win.is_maximized()) {
+                        win.unmaximize();
+                        didUnmaximize = true;
+                    }
+                } else if (win.get_maximized() !== 0) {
+                    win.unmaximize(Meta.MaximizeFlags.BOTH);
+                    didUnmaximize = true;
+                }
+
+                // Programmatic placement (user_op = false) avoids snap/edge-resistance overrides.
+                win.move_resize_frame(false, r.x, r.y, r.width, r.height);
+                const after = win.get_frame_rect();
+                const fit = fitRectInArea(r, after, area, outer);
+                if (Math.abs(after.x - fit.x) >= 2 || Math.abs(after.y - fit.y) >= 2)
+                    win.move_frame(false, fit.x, fit.y);
+
+                if (measureMinSizes && !didUnmaximize && !st.monocle) {
+                    const id = win.get_id();
+                    const prev = this._minSizes.get(id) ?? {w: 0, h: 0};
+                    let nw = prev.w;
+                    let nh = prev.h;
+                    if (after.width > r.width + 6)
+                        nw = Math.max(nw, after.width);
+                    else if (nw > 0 && after.width < nw - 6)
+                        nw = after.width > r.width + 6 ? after.width : 0;
+
+                    if (after.height > r.height + 6)
+                        nh = Math.max(nh, after.height);
+                    else if (nh > 0 && after.height < nh - 6)
+                        nh = after.height > r.height + 6 ? after.height : 0;
+
+                    if (nw !== prev.w || nh !== prev.h) {
+                        if (nw > 0 || nh > 0)
+                            this._minSizes.set(id, {w: nw, h: nh});
+                        else
+                            this._minSizes.delete(id);
+                        minSizesChanged = true;
+                    }
+                }
+            }
+        } finally {
+            this._isTiling = false;
+        }
+
+        if (didUnmaximize) {
+            this._scheduleTile(() => this._tileWorkspaceMonitor(ws, monIdx, false));
+            this._scheduleDelayedTile(140, () => this._tileWorkspaceMonitor(ws, monIdx, true));
+        } else if (minSizesChanged) {
+            this._tileWorkspaceMonitor(ws, monIdx, false);
         }
     }
 
+    _onGrabOpBegin(win) {
+        if (this._paused || !win || !this._isManageable(win))
+            return;
+        const r = win.get_frame_rect();
+        this._grabStart.set(win.get_id(), {x: r.x, y: r.y, width: r.width, height: r.height});
+    }
+
     _onGrabOpEnd(win) {
+        if (!win)
+            return;
+        const start = this._grabStart.get(win.get_id());
+        this._grabStart.delete(win.get_id());
         if (this._paused || !this._isManageable(win) || this._floating.has(win.get_id()))
             return;
         const ws = win.get_workspace();
         const monIdx = win.get_monitor();
         const wins = this._tiledWindowsFor(ws, monIdx);
         if (wins.length < 2) {
-            this._tileWorkspaceMonitor(ws, monIdx);
+            this._tileWorkspaceMonitor(ws, monIdx, false);
             return;
         }
         const idx = wins.indexOf(win);
@@ -270,27 +438,11 @@ export default class TesseraExtension extends Extension {
             return;
 
         const st = this._stateFor(ws.index(), monIdx);
-        const inner = this._settings.get_int('inner-gap');
-        const outer = this._settings.get_int('outer-gap');
-        const area = ws.get_work_area_for_monitor(monIdx);
-        const orient = ORIENTATIONS[st.orientationIdx];
-        const rects = computeTesseraLayout(
-            {x: area.x, y: area.y, width: area.width, height: area.height},
-            wins.length,
-            {
-                innerGap: inner,
-                outerGap: outer,
-                masterRatio: st.masterRatio,
-                masterCount: st.masterCount,
-                orientation: orient,
-                monocle: st.monocle,
-                stackSplits: st.stackSplits,
-            }
-        );
-        const oldR = rects[idx];
+        const {area, inner, outer, orient, rects} = this._computeRects(ws, monIdx, wins, st);
+        const ref = start ?? rects[idx];
         const cur = win.get_frame_rect();
 
-        if (Math.abs(cur.width - oldR.width) >= 3 || Math.abs(cur.height - oldR.height) >= 3) {
+        if (Math.abs(cur.width - ref.width) >= 4 || Math.abs(cur.height - ref.height) >= 4) {
             const usable = insetRect(area, outer);
             const part = partitionMasterStack(st.masterCount, wins.length);
             const isMaster = part.masters.includes(idx);
@@ -302,7 +454,7 @@ export default class TesseraExtension extends Extension {
                 const newMasterPx = isMaster ? actP : availP - actP;
                 st.masterRatio = clamp(newMasterPx / availP, MIN_MASTER_RATIO, MAX_MASTER_RATIO);
             }
-            this._tileWorkspaceMonitor(ws, monIdx);
+            this._tileWorkspaceMonitor(ws, monIdx, false);
             return;
         }
 
@@ -323,7 +475,7 @@ export default class TesseraExtension extends Extension {
                         this._order.splice(posB + (posA < posB ? 0 : 1), 0, win);
                         st.masterCount = 2;
                         st.dragSplitMaster = true;
-                        this._tileWorkspaceMonitor(ws, monIdx);
+                        this._tileWorkspaceMonitor(ws, monIdx, false);
                         return;
                     }
                 }
@@ -332,7 +484,7 @@ export default class TesseraExtension extends Extension {
                 break;
             }
         }
-        this._tileWorkspaceMonitor(ws, monIdx);
+        this._tileWorkspaceMonitor(ws, monIdx, false);
     }
 
     _focusOrMove(dir, isMove) {
@@ -355,20 +507,7 @@ export default class TesseraExtension extends Extension {
         if (st.monocle) {
             targetIdx = (idx + (dir === 'right' || dir === 'down' ? 1 : -1) + wins.length) % wins.length;
         } else {
-            const area = ws.get_work_area_for_monitor(monIdx);
-            const rects = computeTesseraLayout(
-                {x: area.x, y: area.y, width: area.width, height: area.height},
-                wins.length,
-                {
-                    innerGap: this._settings.get_int('inner-gap'),
-                    outerGap: this._settings.get_int('outer-gap'),
-                    masterRatio: st.masterRatio,
-                    masterCount: st.masterCount,
-                    orientation: ORIENTATIONS[st.orientationIdx],
-                    monocle: false,
-                    stackSplits: st.stackSplits,
-                }
-            );
+            const {rects} = this._computeRects(ws, monIdx, wins, st);
             targetIdx = findNeighborIndex(rects, idx, dir);
         }
         if (targetIdx === -1)
@@ -379,7 +518,7 @@ export default class TesseraExtension extends Extension {
             const b = this._order.indexOf(wins[targetIdx]);
             if (a !== -1 && b !== -1)
                 [this._order[a], this._order[b]] = [this._order[b], this._order[a]];
-            this._tileWorkspaceMonitor(ws, monIdx);
+            this._tileWorkspaceMonitor(ws, monIdx, false);
             win.activate(global.get_current_time());
         } else {
             wins[targetIdx].activate(global.get_current_time());
@@ -400,7 +539,7 @@ export default class TesseraExtension extends Extension {
         const b = this._order.indexOf(target);
         if (a !== -1 && b !== -1) {
             [this._order[a], this._order[b]] = [this._order[b], this._order[a]];
-            this._tileWorkspaceMonitor(ws, monIdx);
+            this._tileWorkspaceMonitor(ws, monIdx, false);
             win.activate(global.get_current_time());
         }
     }
@@ -410,7 +549,7 @@ export default class TesseraExtension extends Extension {
         const monIdx = global.display.get_current_monitor();
         const st = this._stateFor(ws.index(), monIdx);
         st.orientationIdx = (st.orientationIdx + 1) % ORIENTATIONS.length;
-        this._tileWorkspaceMonitor(ws, monIdx);
+        this._tileWorkspaceMonitor(ws, monIdx, false);
     }
 
     _toggleMonocle() {
@@ -418,7 +557,7 @@ export default class TesseraExtension extends Extension {
         const monIdx = global.display.get_current_monitor();
         const st = this._stateFor(ws.index(), monIdx);
         st.monocle = !st.monocle;
-        this._tileWorkspaceMonitor(ws, monIdx);
+        this._tileWorkspaceMonitor(ws, monIdx, false);
     }
 
     _resizeMaster(sign) {
@@ -427,7 +566,7 @@ export default class TesseraExtension extends Extension {
         const st = this._stateFor(ws.index(), monIdx);
         const step = this._settings.get_double('resize-step');
         st.masterRatio = clamp(st.masterRatio + sign * step, MIN_MASTER_RATIO, MAX_MASTER_RATIO);
-        this._tileWorkspaceMonitor(ws, monIdx);
+        this._tileWorkspaceMonitor(ws, monIdx, false);
     }
 
     _toggleFloating() {
@@ -439,6 +578,6 @@ export default class TesseraExtension extends Extension {
             this._floating.delete(id);
         else
             this._floating.add(id);
-        this._tileWindowTarget(win);
+        this._tileWindowTarget(win, false);
     }
 }
