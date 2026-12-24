@@ -39,7 +39,7 @@ No installer or runtime dependencies required (statically linked):
 
 Tip: Disabling **Animation effects** in Windows Settings (*Accessibility → Visual effects*) removes fade/zoom transitions when windows tile.
 
-### KDE Plasma 6 (Linux Wayland & X11)
+### KDE Plasma 6 (Linux Wayland)
 
 Download `tessera-kwin.kwinscript` from [Releases](https://github.com/builtbykev/tessera/releases), then run:
 
@@ -83,7 +83,7 @@ Log out/in on Wayland and enable **Tessera** in the *Extensions* app (see [integ
 **Workspaces & Displays**
 - Workspaces `1`-`4` enabled (`5`-`9` commented out, up to 32 supported) with `hide` or `minimize` mode (Windows).
 - Multi-monitor with `PerMonitorV2` DPI scaling and live display-change handling.
-- App coverage for UWP/WinUI windows on Windows and native Wayland/X11 windows on KDE & GNOME.
+- App coverage for UWP/WinUI windows on Windows and native Wayland windows on KDE & GNOME.
 - Window rules by process, class, or title (`ignore`, `float`, `workspace`) using ReDoS-safe wildcards.
 
 **Config & Safety**
@@ -206,7 +206,7 @@ cargo build --release --target x86_64-pc-windows-msvc --bin tessera
 
 ## Support
 
-Tessera is free and open-source. If you find it useful and want to buy me a coffee: [buymeacoffee.com/builtbykev](https://buymeacoffee.com/builtbykev)
+Tessera is free and open-source. If it makes your work a little better, feel free to support me: [buymeacoffee.com/builtbykev](https://buymeacoffee.com/builtbykev)
 
 ## Credits & License
 
