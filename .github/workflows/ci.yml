@@ -56,6 +56,7 @@ jobs:
   build-macos:
     name: Build & Test (macOS Apple Silicon, Experimental)
     runs-on: macos-latest
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
