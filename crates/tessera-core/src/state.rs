@@ -823,41 +823,21 @@ impl TesseraEngine {
         // Stack's left edge in `MasterLeft`), so resizing a nested vertical dwindle split inside
         // the stack (like `W3 | W4`) never accidentally moves Master!
         if has_stack {
-            let (shared_edge_moved, old_primary, actual_primary, usable_primary, is_horizontal) =
-                match orientation {
-                    Orientation::MasterLeft => {
-                        let moved = if is_master {
-                            (actual.right() - old_rect.right()).abs() >= MOUSE_RESIZE_THRESHOLD_PX
-                        } else {
-                            (actual.x - old_rect.x).abs() >= MOUSE_RESIZE_THRESHOLD_PX
-                        };
-                        (moved, old_rect.width, actual.width, usable.width, true)
-                    }
-                    Orientation::MasterRight => {
-                        let moved = if is_master {
-                            (actual.x - old_rect.x).abs() >= MOUSE_RESIZE_THRESHOLD_PX
-                        } else {
-                            (actual.right() - old_rect.right()).abs() >= MOUSE_RESIZE_THRESHOLD_PX
-                        };
-                        (moved, old_rect.width, actual.width, usable.width, true)
-                    }
-                    Orientation::MasterTop => {
-                        let moved = if is_master {
-                            (actual.bottom() - old_rect.bottom()).abs() >= MOUSE_RESIZE_THRESHOLD_PX
-                        } else {
-                            (actual.y - old_rect.y).abs() >= MOUSE_RESIZE_THRESHOLD_PX
-                        };
-                        (moved, old_rect.height, actual.height, usable.height, false)
-                    }
-                    Orientation::MasterBottom => {
-                        let moved = if is_master {
-                            (actual.y - old_rect.y).abs() >= MOUSE_RESIZE_THRESHOLD_PX
-                        } else {
-                            (actual.bottom() - old_rect.bottom()).abs() >= MOUSE_RESIZE_THRESHOLD_PX
-                        };
-                        (moved, old_rect.height, actual.height, usable.height, false)
-                    }
-                };
+            let is_horizontal = matches!(
+                orientation,
+                Orientation::MasterLeft | Orientation::MasterRight
+            );
+            let usable_primary = if is_horizontal {
+                usable.width
+            } else {
+                usable.height
+            };
+            let (old_primary, actual_primary) = if is_horizontal {
+                (old_rect.width, actual.width)
+            } else {
+                (old_rect.height, actual.height)
+            };
+            let shared_edge_moved = is_shared_edge_moved(orientation, old_rect, actual, is_master);
 
             if shared_edge_moved
                 && (actual_primary - old_primary).abs() >= MOUSE_RESIZE_THRESHOLD_PX
@@ -1846,6 +1826,54 @@ impl TesseraEngine {
         let placements = self.compute_monitor_placements(mon_id, ws_idx);
         if !placements.is_empty() {
             cmds.push(PlatformCommand::ApplyLayout(placements));
+        }
+    }
+}
+
+const fn is_shared_edge_moved(
+    orientation: Orientation,
+    old_rect: Rect,
+    actual: Rect,
+    is_master: bool,
+) -> bool {
+    let dw = (actual.width - old_rect.width).abs();
+    let dh = (actual.height - old_rect.height).abs();
+    match orientation {
+        Orientation::MasterLeft => {
+            if is_master {
+                (actual.right() - old_rect.right()).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+            } else {
+                (actual.x - old_rect.x).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+                    && (actual.right() - old_rect.right()).abs() < MOUSE_RESIZE_THRESHOLD_PX
+                    && dw > dh
+            }
+        }
+        Orientation::MasterRight => {
+            if is_master {
+                (actual.x - old_rect.x).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+            } else {
+                (actual.right() - old_rect.right()).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+                    && (actual.x - old_rect.x).abs() < MOUSE_RESIZE_THRESHOLD_PX
+                    && dw > dh
+            }
+        }
+        Orientation::MasterTop => {
+            if is_master {
+                (actual.bottom() - old_rect.bottom()).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+            } else {
+                (actual.y - old_rect.y).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+                    && (actual.bottom() - old_rect.bottom()).abs() < MOUSE_RESIZE_THRESHOLD_PX
+                    && dh > dw
+            }
+        }
+        Orientation::MasterBottom => {
+            if is_master {
+                (actual.y - old_rect.y).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+            } else {
+                (actual.bottom() - old_rect.bottom()).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+                    && (actual.y - old_rect.y).abs() < MOUSE_RESIZE_THRESHOLD_PX
+                    && dh > dw
+            }
         }
     }
 }
@@ -3228,5 +3256,35 @@ mod tests {
         let after = extract_placements(&cmds);
         assert!((after[0].rect.width - (orig_master.width - 100)).abs() <= 2);
         assert!(after[1].rect.x < orig_w3.x);
+    }
+
+    #[test]
+    fn usecase_vertical_stack_resize_never_moves_master() {
+        let mut engine = TesseraEngine::new(
+            vec![mon(1, 0, 0, 1920, 1040, true)],
+            &default_workspaces(),
+            EngineConfig::default(),
+        );
+        let mut init_cmds = Vec::new();
+        for id in 1..=6 {
+            init_cmds = engine.add_window(&win(id, "term.exe", 1));
+        }
+        let init = extract_placements(&init_cmds);
+        let orig_master = init[0].rect;
+        let orig_w3 = init[2].rect;
+
+        // Simulate dragging W3's bottom edge vertically (+90px) with a small 6px x-jitter
+        let dragged_w3 = Rect::new(
+            orig_w3.x + 6,
+            orig_w3.y,
+            orig_w3.width - 6,
+            orig_w3.height + 90,
+        );
+        let cmds =
+            engine.on_window_move_size_end(WindowId(3), MonitorId(1), Some(dragged_w3), None);
+        let after = extract_placements(&cmds);
+        // Master width MUST remain 100% untouched!
+        assert_eq!(after[0].rect, orig_master);
+        assert!((after[2].rect.height - (orig_w3.height + 90)).abs() <= 2);
     }
 }

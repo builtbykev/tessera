@@ -239,9 +239,10 @@ export function computeTesseraLayout(workArea, count, params) {
         const r0 = Number.isFinite(sSplits[0]) ? sSplits[0] : 0.5;
         const r1 = Number.isFinite(sSplits[1]) ? sSplits[1] : 0.5;
         const r2 = Number.isFinite(sSplits[2]) ? sSplits[2] : 0.5;
+        const r3 = Number.isFinite(sSplits[3]) ? sSplits[3] : 0.5;
         const [outer0, outer1] = splitPair(stackArea, inner, splitTopBottom, r0);
         const [col0, col1] = splitPair(outer1, inner, !splitTopBottom, r1);
-        const [colA0, colA1] = splitPair(col0, inner, splitTopBottom, 0.5);
+        const [colA0, colA1] = splitPair(col0, inner, splitTopBottom, r3);
         const [colB0, colB1] = splitPair(col1, inner, splitTopBottom, r2);
         stackRects = [outer0, colA0, colB0, colB1, colA1];
     } else {

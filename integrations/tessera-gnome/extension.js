@@ -41,6 +41,7 @@ export default class TesseraExtension extends Extension {
         this._winSignals = new Map();
         this._minSizes = new Map();
         this._grabStart = new Map();
+        this._maskedActors = new Map();
         this._firstFrameSeen = new WeakSet();
         this._idleIds = new Set();
         this._timeoutIds = new Set();
@@ -58,6 +59,8 @@ export default class TesseraExtension extends Extension {
             if (win) {
                 this._trackWindow(win);
                 this._watchFirstFrame(win, actor);
+                if (!this._paused && this._isManageable(win) && !this._floating.has(win.get_id()))
+                    this._maskActorSafe(actor);
                 this._scheduleSettle(win);
             }
         });
@@ -125,6 +128,8 @@ export default class TesseraExtension extends Extension {
 
     disable() {
         this._settleTimerId = null;
+        for (const actor of Array.from(this._maskedActors.keys()))
+            this._unmaskActorSafe(actor);
         for (const id of this._idleIds)
             GLib.Source.remove(id);
         this._idleIds.clear();
@@ -160,12 +165,46 @@ export default class TesseraExtension extends Extension {
     }
 
     _scheduleTile(fn) {
-        const id = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+        const id = GLib.idle_add(GLib.PRIORITY_HIGH_IDLE, () => {
             this._idleIds.delete(id);
             fn();
             return GLib.SOURCE_REMOVE;
         });
         this._idleIds.add(id);
+    }
+
+    _maskActorSafe(actor) {
+        if (!actor || this._maskedActors.has(actor))
+            return;
+        // Pure opacity property write only: never kills Mutter transitions or calls move_resize synchronously.
+        try {
+            actor.set_opacity?.(0);
+        } catch (_e) {
+            return;
+        }
+        const timerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
+            this._timeoutIds.delete(timerId);
+            this._unmaskActorSafe(actor);
+            return GLib.SOURCE_REMOVE;
+        });
+        this._timeoutIds.add(timerId);
+        this._maskedActors.set(actor, timerId);
+    }
+
+    _unmaskActorSafe(actor) {
+        const timerId = this._maskedActors.get(actor);
+        if (timerId === undefined)
+            return;
+        this._maskedActors.delete(actor);
+        if (this._timeoutIds.has(timerId)) {
+            this._timeoutIds.delete(timerId);
+            GLib.Source.remove(timerId);
+        }
+        try {
+            actor.set_opacity?.(255);
+        } catch (_e) {
+            // Actor may already be disposed.
+        }
     }
 
     _scheduleDelayedTile(ms, fn) {
@@ -234,7 +273,10 @@ export default class TesseraExtension extends Extension {
                 }
                 id = 0;
             }
-            this._scheduleTile(() => this._tileWindowTarget(win, false));
+            this._scheduleTile(() => {
+                this._tileWindowTarget(win, false);
+                this._unmaskActorSafe(actor);
+            });
         });
         const list = this._winSignals.get(win) ?? [];
         list.push([actor, id]);
@@ -251,6 +293,9 @@ export default class TesseraExtension extends Extension {
 
         this._connectWin(win, win, 'unmanaged', () => {
             const winId = win.get_id();
+            const winActor = win.get_compositor_private?.();
+            if (winActor)
+                this._unmaskActorSafe(winActor);
             const ws = win.get_workspace?.();
             const monIdx = win.get_monitor?.();
             this._disconnectWin(win);

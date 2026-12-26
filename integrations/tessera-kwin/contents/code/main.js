@@ -166,9 +166,10 @@ function computeTesseraLayout(workArea, count, params) {
         var r0 = (sSplits.length > 0 && isFinite(sSplits[0])) ? sSplits[0] : 0.5;
         var r1 = (sSplits.length > 1 && isFinite(sSplits[1])) ? sSplits[1] : 0.5;
         var r2 = (sSplits.length > 2 && isFinite(sSplits[2])) ? sSplits[2] : 0.5;
+        var r3 = (sSplits.length > 3 && isFinite(sSplits[3])) ? sSplits[3] : 0.5;
         var outerS = splitPair(stackArea, inner, splitTopBottom, r0);
         var colsS = splitPair(outerS[1], inner, !splitTopBottom, r1);
-        var colA = splitPair(colsS[0], inner, splitTopBottom, 0.5);
+        var colA = splitPair(colsS[0], inner, splitTopBottom, r3);
         var colB = splitPair(colsS[1], inner, splitTopBottom, r2);
         stackRects = [outerS[0], colA[0], colB[0], colB[1], colA[1]];
     } else {
@@ -619,31 +620,46 @@ if (typeof workspace !== "undefined") {
                     var availP = Math.max(2, (isHoriz ? usable.width : usable.height) - effGap);
                     var newMasterPx = 0;
 
+                    var primaryDominant = isHoriz ? (dw > dh) : (dh > dw);
+                    var stackCanMoveMaster = false;
+
                     if (orient === "MasterLeft") {
                         sharedMoved = isMaster
-                            ? Math.abs((cur.x + cur.width) - (refR.x + refR.width)) >= 4
-                            : Math.abs(cur.x - refR.x) >= 4;
+                            ? (Math.abs((cur.x + cur.width) - (refR.x + refR.width)) >= 4 && dw >= 4)
+                            : (Math.abs(cur.x - refR.x) >= 4
+                                && Math.abs((cur.x + cur.width) - (refR.x + refR.width)) < 4
+                                && dw >= 4 && primaryDominant);
+                        stackCanMoveMaster = !isMaster && sharedMoved;
                         newMasterPx = isMaster
                             ? ((cur.x + cur.width) - usable.x)
                             : (cur.x - usable.x - effGap);
                     } else if (orient === "MasterRight") {
                         sharedMoved = isMaster
-                            ? Math.abs(cur.x - refR.x) >= 4
-                            : Math.abs((cur.x + cur.width) - (refR.x + refR.width)) >= 4;
+                            ? (Math.abs(cur.x - refR.x) >= 4 && dw >= 4)
+                            : (Math.abs((cur.x + cur.width) - (refR.x + refR.width)) >= 4
+                                && Math.abs(cur.x - refR.x) < 4
+                                && dw >= 4 && primaryDominant);
+                        stackCanMoveMaster = !isMaster && sharedMoved;
                         newMasterPx = isMaster
                             ? ((usable.x + usable.width) - cur.x)
                             : ((usable.x + usable.width) - (cur.x + cur.width) - effGap);
                     } else if (orient === "MasterTop") {
                         sharedMoved = isMaster
-                            ? Math.abs((cur.y + cur.height) - (refR.y + refR.height)) >= 4
-                            : Math.abs(cur.y - refR.y) >= 4;
+                            ? (Math.abs((cur.y + cur.height) - (refR.y + refR.height)) >= 4 && dh >= 4)
+                            : (Math.abs(cur.y - refR.y) >= 4
+                                && Math.abs((cur.y + cur.height) - (refR.y + refR.height)) < 4
+                                && dh >= 4 && primaryDominant);
+                        stackCanMoveMaster = !isMaster && sharedMoved;
                         newMasterPx = isMaster
                             ? ((cur.y + cur.height) - usable.y)
                             : (cur.y - usable.y - effGap);
                     } else {
                         sharedMoved = isMaster
-                            ? Math.abs(cur.y - refR.y) >= 4
-                            : Math.abs((cur.y + cur.height) - (refR.y + refR.height)) >= 4;
+                            ? (Math.abs(cur.y - refR.y) >= 4 && dh >= 4)
+                            : (Math.abs((cur.y + cur.height) - (refR.y + refR.height)) >= 4
+                                && Math.abs(cur.y - refR.y) < 4
+                                && dh >= 4 && primaryDominant);
+                        stackCanMoveMaster = !isMaster && sharedMoved;
                         newMasterPx = isMaster
                             ? ((usable.y + usable.height) - cur.y)
                             : ((usable.y + usable.height) - (cur.y + cur.height) - effGap);
@@ -652,10 +668,12 @@ if (typeof workspace !== "undefined") {
                     if (sharedMoved) {
                         st.masterRatio = clamp(newMasterPx / availP, MIN_MASTER_RATIO, MAX_MASTER_RATIO);
                     }
-                    if (stackIdx !== -1 && part.stack.length === 5) {
-                        applySymmetric5StackResize(st, orient, config.innerGap, rects, part.stack, stackIdx, refR, cur);
-                    } else if (stackIdx !== -1 && part.stack.length >= 2) {
-                        applyDwindleStackResize(st, orient, config.innerGap, rects, part.stack, stackIdx, refR, cur);
+                    if (!stackCanMoveMaster) {
+                        if (stackIdx !== -1 && part.stack.length === 5) {
+                            applySymmetric5StackResize(st, orient, config.innerGap, rects, part.stack, stackIdx, refR, cur);
+                        } else if (stackIdx !== -1 && part.stack.length >= 2) {
+                            applyDwindleStackResize(st, orient, config.innerGap, rects, part.stack, stackIdx, refR, cur);
+                        }
                     }
                 }
                 tileOutput(output, desktop);
