@@ -29,21 +29,29 @@ Most tiling window managers trade simplicity or security for extra features. Tes
 
 ### Windows 10/11
 
-No installer or runtime dependencies required (statically linked):
+Install via [Scoop](https://scoop.sh/):
 
-1. Download `tessera.exe` from [Releases](https://github.com/builtbykev/tessera/releases) (verify with `SHA256SUMS.txt`).
-2. Double-click `tessera.exe`. It runs silently in the background and creates:
+```powershell
+scoop bucket add builtbykev https://github.com/builtbykev/scoop-bucket
+scoop install tessera
+```
+
+Or download `tessera.exe` directly from [Releases](https://github.com/builtbykev/tessera/releases) (no installer or runtime dependencies required, statically linked; verify with `SHA256SUMS.txt`):
+
+1. Double-click `tessera.exe`. It runs silently in the background and creates:
    ```text
    %USERPROFILE%\.tessera\config.yaml
    ```
-3. *(Optional)* Right-click the tray icon → **Autostart with Windows** (or run `.\tessera.exe autostart enable`). Tessera copies itself to `%USERPROFILE%\.tessera\tessera.exe` and registers `HKCU\...\Run`.
-4. **Updating:** Launch the new `tessera.exe`. It replaces the older instance cleanly and keeps your `config.yaml`. Use **Reset Config to Default** from the tray menu to regenerate defaults (saves a `.bak`).
+2. *(Optional)* Right-click the tray icon → **Autostart with Windows** (or run `.\tessera.exe autostart enable`). Tessera copies itself to `%USERPROFILE%\.tessera\tessera.exe` and registers `HKCU\...\Run`.
+3. **Updating:** Launch the new `tessera.exe` (or run `scoop update tessera`). It replaces the older instance cleanly and keeps your `config.yaml`. Use **Reset Config to Default** from the tray menu to regenerate defaults (saves a `.bak`).
 
 Tip: Disabling **Animation effects** in Windows Settings (*Accessibility → Visual effects*) removes fade/zoom transitions when windows tile.
 
 ### KDE Plasma 6 (Linux Wayland)
 
-Download `tessera-kwin.kwinscript` from [Releases](https://github.com/builtbykev/tessera/releases), then run:
+Install directly from the [KDE Store](https://store.kde.org/p/2385378/) (*System Settings → Window Management → KWin Scripts → Get New...* and search for **Tessera**).
+
+Or download `tessera-kwin.kwinscript` from [Releases](https://github.com/builtbykev/tessera/releases), then run:
 
 ```bash
 kpackagetool6 -t KWin/Script -i tessera-kwin.kwinscript
