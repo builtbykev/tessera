@@ -161,7 +161,7 @@ function splitPair(area, gap, splitTopBottom, ratio) {
     ];
 }
 
-function splitBalanced(area, count, gap, splitTopBottom, out) {
+function splitBalanced(area, count, gap, splitTopBottom, splits, nodeIdx, out) {
     if (count <= 0)
         return;
     if (count === 1) {
@@ -169,9 +169,13 @@ function splitBalanced(area, count, gap, splitTopBottom, out) {
         return;
     }
     const mid = Math.floor(count / 2);
-    const [first, second] = splitPair(area, gap, splitTopBottom, mid / count);
-    splitBalanced(first, mid, gap, !splitTopBottom, out);
-    splitBalanced(second, count - mid, gap, !splitTopBottom, out);
+    const defaultRatio = mid / count;
+    const r = splits && splits.length > nodeIdx && Number.isFinite(splits[nodeIdx]) && splits[nodeIdx] > 0
+        ? clamp(splits[nodeIdx], MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)
+        : defaultRatio;
+    const [first, second] = splitPair(area, gap, splitTopBottom, r);
+    splitBalanced(first, mid, gap, !splitTopBottom, splits, nodeIdx * 2 + 1, out);
+    splitBalanced(second, count - mid, gap, !splitTopBottom, splits, nodeIdx * 2 + 2, out);
 }
 
 function splitDwindle(area, count, gap, splitTopBottom, splits, out) {
@@ -223,13 +227,19 @@ export function computeTesseraLayout(workArea, count, params) {
     }
 
     const masterRects = [];
+    const mSplits = params.masterSplits ?? [];
     if (part.masters.length >= 3 && (params.masterCount ?? 1) === 1) {
-        // Keep hero Master (W1) at 50%; balance overflow windows (W6, W7, W8, ...) fairly.
-        const [hero, tail] = splitPair(masterArea, inner, splitTopBottom, 0.5);
+        // Keep hero Master (W1) at mSplits[0] (default 50%); balance overflow windows (W7..W14+)
+        // with heap-indexed splits (root tail = 1, children = 2*i+1 / 2*i+2).
+        const heroR = mSplits.length > 0 && Number.isFinite(mSplits[0]) && mSplits[0] > 0
+            ? clamp(mSplits[0], MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)
+            : 0.5;
+        const [hero, tail] = splitPair(masterArea, inner, splitTopBottom, heroR);
         masterRects.push(hero);
-        splitBalanced(tail, part.masters.length - 1, inner, !splitTopBottom, masterRects);
+        splitBalanced(tail, part.masters.length - 1, inner, !splitTopBottom, mSplits, 1, masterRects);
     } else {
-        splitDwindle(masterArea, part.masters.length, inner, splitTopBottom, [], masterRects);
+        const heroSlice = mSplits.length > 0 && Number.isFinite(mSplits[0]) && mSplits[0] > 0 ? [mSplits[0]] : [];
+        splitDwindle(masterArea, part.masters.length, inner, splitTopBottom, heroSlice, masterRects);
     }
 
     let stackRects = [];

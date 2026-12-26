@@ -124,7 +124,7 @@ pub fn compute_layout_constrained(
     min_sizes: &[MinSize],
 ) -> Vec<WindowPlacement> {
     let splits = weights_to_splits(stack_weights);
-    compute_layout_with_splits(work_area, windows, params, &splits, min_sizes)
+    compute_layout_with_splits(work_area, windows, params, &splits, &[], min_sizes)
 }
 
 /// Converts legacy pairwise `stack_weights` into independent per-split ratios in `[0.15, 0.85]`.
@@ -141,13 +141,16 @@ fn weights_to_splits(weights: &[f32]) -> Vec<f32> {
     out
 }
 
-/// Computes layout using independent per-node `stack_splits` ratios (length `stack_count - 1`),
-/// so resizing a nested dwindle split (e.g. `W3 | W4`) never shifts an outer split (e.g. `W2`).
+/// Computes layout using independent per-node `stack_splits` and `master_splits` ratios
+/// (for 7+ windows, `master_splits` stores heap-indexed binary-tree ratios: `0` = hero `W1` vs
+/// tail `W7+`, left/right children at `2*i + 1` / `2*i + 2`), so resizing any inner border in
+/// `W7..W14+` never shifts `W1` or the Stack!
 pub(crate) fn compute_layout_with_splits(
     work_area: Rect,
     windows: &[WindowId],
     params: LayoutParams,
     stack_splits: &[f32],
+    master_splits: &[f32],
     min_sizes: &[MinSize],
 ) -> Vec<WindowPlacement> {
     if windows.is_empty() || !work_area.is_valid() {
@@ -218,6 +221,7 @@ pub(crate) fn compute_layout_with_splits(
         inner,
         split_top_bottom,
         params.master_count,
+        master_splits,
         &master_min_vec,
     );
 
@@ -364,19 +368,27 @@ fn layout_master_region(
     inner: i32,
     split_top_bottom: bool,
     base_master_count: usize,
+    master_splits: &[f32],
     master_min_vec: &[MinSize],
 ) -> Vec<Rect> {
     let mut out = Vec::with_capacity(master_min_vec.len());
     if master_min_vec.len() >= 3 && base_master_count == 1 {
-        // Keep the original hero Master (index 0) at 50%, and balance all overflow windows
-        // (`W6, W7, W8, ...`) fairly inside the second half so no tile shrinks into crumbs.
+        // Keep the original hero Master (index 0) at `master_splits[0]` (default 50%), and
+        // balance all overflow windows (`W7, W8, ..., W14+`) with heap-indexed splits (`1..`).
         let tail_min = subtree_min_size_balanced(&master_min_vec[1..], inner, !split_top_bottom);
+        let hero_ratio = master_splits
+            .first()
+            .copied()
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .map_or(0.5, |r| {
+                r.clamp(MIN_STACK_SPLIT_RATIO, MAX_STACK_SPLIT_RATIO)
+            });
         let pair = if split_top_bottom {
             split_vertical(
                 master_area,
                 2,
                 inner,
-                &[0.5, 0.5],
+                &[hero_ratio, 1.0 - hero_ratio],
                 &[master_min_vec[0].height, tail_min.height],
             )
         } else {
@@ -384,7 +396,7 @@ fn layout_master_region(
                 master_area,
                 2,
                 inner,
-                &[0.5, 0.5],
+                &[hero_ratio, 1.0 - hero_ratio],
                 &[master_min_vec[0].width, tail_min.width],
             )
         };
@@ -394,14 +406,20 @@ fn layout_master_region(
             inner,
             !split_top_bottom,
             &master_min_vec[1..],
+            master_splits,
+            1,
             &mut out,
         );
     } else {
+        let hero_slice = master_splits
+            .first()
+            .filter(|r| r.is_finite() && **r > 0.0)
+            .map_or(&[][..], |_| &master_splits[..1]);
         split_dwindle_stack(
             master_area,
             inner,
             split_top_bottom,
-            &[],
+            hero_slice,
             master_min_vec,
             &mut out,
         );
@@ -684,6 +702,8 @@ fn split_balanced(
     gap: i32,
     split_top_bottom: bool,
     min_sizes: &[MinSize],
+    splits: &[f32],
+    node_idx: usize,
     out: &mut Vec<Rect>,
 ) {
     match min_sizes {
@@ -696,15 +716,38 @@ fn split_balanced(
             let a_min = subtree_min_size_balanced(left_mins, gap, !split_top_bottom);
             let b_min = subtree_min_size_balanced(right_mins, gap, !split_top_bottom);
             let total = min_sizes.len() as f32;
-            let weights = [mid as f32 / total, (min_sizes.len() - mid) as f32 / total];
+            let ratio = splits
+                .get(node_idx)
+                .copied()
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .map_or(mid as f32 / total, |r| {
+                    r.clamp(MIN_STACK_SPLIT_RATIO, MAX_STACK_SPLIT_RATIO)
+                });
+            let weights = [ratio, 1.0 - ratio];
 
             let pair = if split_top_bottom {
                 split_vertical(area, 2, gap, &weights, &[a_min.height, b_min.height])
             } else {
                 split_horizontal(area, 2, gap, &weights, &[a_min.width, b_min.width])
             };
-            split_balanced(pair[0], gap, !split_top_bottom, left_mins, out);
-            split_balanced(pair[1], gap, !split_top_bottom, right_mins, out);
+            split_balanced(
+                pair[0],
+                gap,
+                !split_top_bottom,
+                left_mins,
+                splits,
+                node_idx.saturating_mul(2).saturating_add(1),
+                out,
+            );
+            split_balanced(
+                pair[1],
+                gap,
+                !split_top_bottom,
+                right_mins,
+                splits,
+                node_idx.saturating_mul(2).saturating_add(2),
+                out,
+            );
         }
     }
 }

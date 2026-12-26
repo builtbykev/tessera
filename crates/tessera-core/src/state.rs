@@ -61,6 +61,10 @@ struct Workspace {
     /// Independent split ratio `(0.15..=0.85)` for each internal node inside the dwindle stack
     /// (length `stack_count.saturating_sub(1)`).
     stack_splits: Vec<f32>,
+    /// Heap-indexed split ratios for overflow windows inside Master (`W7..W14+`):
+    /// index `0` is hero `W1` vs tail (`W7+`); children of `i` sit at `2*i + 1` and `2*i + 2`.
+    /// Entries `<= 0.0` mean "use default fair ratio (`mid / len`)".
+    master_splits: Vec<f32>,
 }
 
 impl Workspace {
@@ -79,6 +83,7 @@ impl Workspace {
             master_count: config.default_master_count.max(1),
             drag_split_master: false,
             stack_splits: Vec::new(),
+            master_splits: Vec::new(),
         }
     }
 
@@ -87,6 +92,7 @@ impl Workspace {
             .1
             .len();
         self.stack_splits = vec![0.5; stack_len.saturating_sub(1)];
+        self.master_splits.clear();
     }
 
     fn ensure_stack_splits(&mut self) {
@@ -125,6 +131,7 @@ impl Workspace {
                 self.master_count = config.default_master_count.clamp(1, 8);
                 self.drag_split_master = false;
                 self.stack_splits.clear();
+                self.master_splits.clear();
             } else if self.drag_split_master && self.tiled.len() <= 2 {
                 self.master_count = 1;
                 self.drag_split_master = false;
@@ -837,7 +844,17 @@ impl TesseraEngine {
             } else {
                 (old_rect.height, actual.height)
             };
-            let shared_edge_moved = is_shared_edge_moved(orientation, old_rect, actual, is_master);
+            let touches_divider = window_touches_divider(
+                orientation,
+                &old_placements,
+                &master_indices,
+                &stack_indices,
+                old_rect,
+                is_master,
+            );
+            let master_multi = master_indices.len() >= 2;
+            let shared_edge_moved = touches_divider
+                && is_shared_edge_moved(orientation, old_rect, actual, is_master && !master_multi);
 
             if shared_edge_moved
                 && (actual_primary - old_primary).abs() >= MOUSE_RESIZE_THRESHOLD_PX
@@ -860,7 +877,7 @@ impl TesseraEngine {
             }
         }
 
-        // 2. Secondary-axis resize (independent split nodes inside the stack)
+        // 2. Secondary-axis resize (independent split nodes inside Stack or Master W7..W14+)
         if let Some(stack_idx) = stack_pos {
             did_resize |= self.apply_stack_mouse_resize(
                 ws_idx,
@@ -872,9 +889,105 @@ impl TesseraEngine {
                 old_rect,
                 actual,
             );
+        } else if is_master && master_indices.len() >= 2 {
+            if let Some(m_pos) = master_indices.iter().position(|&i| i == win_pos) {
+                did_resize |= self.apply_master_tree_mouse_resize(
+                    ws_idx,
+                    orientation,
+                    inner,
+                    &old_placements,
+                    &master_indices,
+                    m_pos,
+                    old_rect,
+                    actual,
+                );
+            }
         }
 
         did_resize
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_master_tree_mouse_resize(
+        &mut self,
+        ws_idx: usize,
+        orientation: Orientation,
+        inner: i32,
+        old_placements: &[WindowPlacement],
+        master_indices: &[usize],
+        m_pos: usize,
+        old_rect: Rect,
+        actual: Rect,
+    ) -> bool {
+        let first_tb = matches!(
+            orientation,
+            Orientation::MasterLeft | Orientation::MasterRight
+        );
+        let mut nodes: Vec<(usize, bool, i32, f32, bool)> = Vec::new();
+        // Node 0: hero W1 (m_pos 0) vs tail W7+ (m_pos 1..)
+        let all_rects: Vec<Rect> = master_indices
+            .iter()
+            .filter_map(|&i| old_placements.get(i).map(|p| p.rect))
+            .collect();
+        if all_rects.len() == master_indices.len() {
+            let avail = rect_group_span(&all_rects, first_tb, inner);
+            let cur_r = self.workspaces[ws_idx]
+                .master_splits
+                .first()
+                .copied()
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .unwrap_or(0.5);
+            if m_pos == 0 {
+                nodes.push((0, first_tb, avail, cur_r, true));
+            } else {
+                let tail_rects = &all_rects[1..];
+                let divider = if first_tb {
+                    tail_rects.iter().map(|r| r.y).min().unwrap_or(0)
+                } else {
+                    tail_rects.iter().map(|r| r.x).min().unwrap_or(0)
+                };
+                let start = if first_tb { old_rect.y } else { old_rect.x };
+                if (start - divider).abs() <= 2 {
+                    nodes.push((0, first_tb, avail, cur_r, false));
+                }
+                if master_indices.len() >= 3 {
+                    collect_balanced_master_nodes(
+                        &master_indices[1..],
+                        old_placements,
+                        inner,
+                        !first_tb,
+                        1,
+                        &self.workspaces[ws_idx].master_splits,
+                        master_indices[m_pos],
+                        old_rect,
+                        &mut nodes,
+                    );
+                }
+            }
+        }
+
+        let mut changed = false;
+        for (node_idx, axis_tb, avail, cur_ratio, is_trailing) in nodes {
+            let (delta, len_delta) = rect_edge_delta(old_rect, actual, axis_tb, is_trailing);
+            if delta.abs() < MOUSE_RESIZE_THRESHOLD_PX
+                || len_delta.abs() < MOUSE_RESIZE_THRESHOLD_PX
+            {
+                continue;
+            }
+            let signed_delta = if is_trailing { delta } else { -delta };
+            let next = cur_ratio + (signed_delta as f32) / (avail as f32);
+            if !next.is_finite() {
+                continue;
+            }
+            self.clear_workspace_axis_min_sizes(ws_idx, !axis_tb);
+            let splits = &mut self.workspaces[ws_idx].master_splits;
+            if splits.len() <= node_idx {
+                splits.resize(node_idx + 1, 0.0);
+            }
+            splits[node_idx] = next.clamp(MIN_STACK_SPLIT_RATIO, MAX_STACK_SPLIT_RATIO);
+            changed = true;
+        }
+        changed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1815,6 +1928,7 @@ impl TesseraEngine {
             &ws.tiled,
             ws.layout_params(&self.config),
             &ws.stack_splits,
+            &ws.master_splits,
             &min_sizes,
         )
     }
@@ -1826,6 +1940,154 @@ impl TesseraEngine {
         let placements = self.compute_monitor_placements(mon_id, ws_idx);
         if !placements.is_empty() {
             cmds.push(PlatformCommand::ApplyLayout(placements));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_balanced_master_nodes(
+    indices: &[usize],
+    placements: &[WindowPlacement],
+    inner: i32,
+    split_tb: bool,
+    node_idx: usize,
+    splits: &[f32],
+    target_win_idx: usize,
+    old_rect: Rect,
+    out: &mut Vec<(usize, bool, i32, f32, bool)>,
+) {
+    if indices.len() <= 1 {
+        return;
+    }
+    let mid = indices.len() / 2;
+    let left = &indices[..mid];
+    let right = &indices[mid..];
+    let rects: Vec<Rect> = indices
+        .iter()
+        .filter_map(|&i| placements.get(i).map(|p| p.rect))
+        .collect();
+    let right_rects: Vec<Rect> = right
+        .iter()
+        .filter_map(|&i| placements.get(i).map(|p| p.rect))
+        .collect();
+    let left_rects: Vec<Rect> = left
+        .iter()
+        .filter_map(|&i| placements.get(i).map(|p| p.rect))
+        .collect();
+    if rects.len() == indices.len() && !left_rects.is_empty() && !right_rects.is_empty() {
+        let avail = rect_group_span(&rects, split_tb, inner);
+        let cur_r = splits
+            .get(node_idx)
+            .copied()
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .unwrap_or(mid as f32 / indices.len() as f32);
+        if left.contains(&target_win_idx) {
+            let max_end = if split_tb {
+                left_rects.iter().map(|r| r.bottom()).max().unwrap_or(0)
+            } else {
+                left_rects.iter().map(|r| r.right()).max().unwrap_or(0)
+            };
+            let my_end = if split_tb {
+                old_rect.bottom()
+            } else {
+                old_rect.right()
+            };
+            if (my_end - max_end).abs() <= 2 {
+                out.push((node_idx, split_tb, avail, cur_r, true));
+            }
+            collect_balanced_master_nodes(
+                left,
+                placements,
+                inner,
+                !split_tb,
+                node_idx.saturating_mul(2).saturating_add(1),
+                splits,
+                target_win_idx,
+                old_rect,
+                out,
+            );
+        } else if right.contains(&target_win_idx) {
+            let min_start = if split_tb {
+                right_rects.iter().map(|r| r.y).min().unwrap_or(0)
+            } else {
+                right_rects.iter().map(|r| r.x).min().unwrap_or(0)
+            };
+            let my_start = if split_tb { old_rect.y } else { old_rect.x };
+            if (my_start - min_start).abs() <= 2 {
+                out.push((node_idx, split_tb, avail, cur_r, false));
+            }
+            collect_balanced_master_nodes(
+                right,
+                placements,
+                inner,
+                !split_tb,
+                node_idx.saturating_mul(2).saturating_add(2),
+                splits,
+                target_win_idx,
+                old_rect,
+                out,
+            );
+        }
+    }
+}
+
+fn window_touches_divider(
+    orientation: Orientation,
+    placements: &[WindowPlacement],
+    master_indices: &[usize],
+    stack_indices: &[usize],
+    old_rect: Rect,
+    is_master: bool,
+) -> bool {
+    let is_horizontal = matches!(
+        orientation,
+        Orientation::MasterLeft | Orientation::MasterRight
+    );
+    let group = if is_master {
+        master_indices
+    } else {
+        stack_indices
+    };
+    let (mut min_edge, mut max_edge) = (i32::MAX, i32::MIN);
+    for &idx in group {
+        if let Some(r) = placements.get(idx).map(|p| p.rect) {
+            let (s, e) = if is_horizontal {
+                (r.x, r.right())
+            } else {
+                (r.y, r.bottom())
+            };
+            min_edge = min_edge.min(s);
+            max_edge = max_edge.max(e);
+        }
+    }
+    match orientation {
+        Orientation::MasterLeft => {
+            if is_master {
+                (old_rect.right() - max_edge).abs() <= 2
+            } else {
+                (old_rect.x - min_edge).abs() <= 2
+            }
+        }
+        Orientation::MasterRight => {
+            if is_master {
+                (old_rect.x - min_edge).abs() <= 2
+            } else {
+                (old_rect.right() - max_edge).abs() <= 2
+            }
+        }
+        Orientation::MasterTop => {
+            if is_master {
+                (old_rect.bottom() - max_edge).abs() <= 2
+            } else {
+                (old_rect.y - min_edge).abs() <= 2
+            }
+        }
+        Orientation::MasterBottom => {
+            if is_master {
+                (old_rect.y - min_edge).abs() <= 2
+            } else {
+                (old_rect.bottom() - max_edge).abs() <= 2
+            }
         }
     }
 }
@@ -3286,5 +3548,112 @@ mod tests {
         // Master width MUST remain 100% untouched!
         assert_eq!(after[0].rect, orig_master);
         assert!((after[2].rect.height - (orig_w3.height + 90)).abs() <= 2);
+    }
+
+    #[test]
+    fn usecase_dragging_w4_and_w5_left_border_never_moves_master() {
+        let mut engine = TesseraEngine::new(
+            vec![mon(1, 0, 0, 1920, 1040, true)],
+            &default_workspaces(),
+            EngineConfig::default(),
+        );
+        let mut init_cmds = Vec::new();
+        for id in 1..=6 {
+            init_cmds = engine.add_window(&win(id, "term.exe", 1));
+        }
+        let init = extract_placements(&init_cmds);
+        let orig_master = init[0].rect;
+        let orig_w2 = init[1].rect;
+        let orig_w4 = init[3].rect;
+        let orig_w5 = init[4].rect;
+
+        // Drag W4's left border 100px right (shrinking W4, growing W3/W6).
+        // W4 does NOT touch Master, so Master & W2 MUST stay 100% unchanged!
+        let moved_w4 = Rect::new(
+            orig_w4.x + 100,
+            orig_w4.y,
+            orig_w4.width - 100,
+            orig_w4.height,
+        );
+        let cmds4 = engine.on_window_move_size_end(WindowId(4), MonitorId(1), Some(moved_w4), None);
+        let after4 = extract_placements(&cmds4);
+        assert_eq!(after4[0].rect, orig_master);
+        assert_eq!(after4[1].rect, orig_w2);
+        assert!((after4[3].rect.width - (orig_w4.width - 100)).abs() <= 2);
+
+        // Drag W5's left border 80px left (growing W5/W4, shrinking W3/W6).
+        let after4_w5 = after4[4].rect;
+        let moved_w5 = Rect::new(
+            after4_w5.x - 80,
+            after4_w5.y,
+            after4_w5.width + 80,
+            after4_w5.height,
+        );
+        let cmds5 = engine.on_window_move_size_end(WindowId(5), MonitorId(1), Some(moved_w5), None);
+        let after5 = extract_placements(&cmds5);
+        assert_eq!(after5[0].rect, orig_master);
+        assert_eq!(after5[1].rect, orig_w2);
+        assert!((after5[4].rect.width - (after4_w5.width + 80)).abs() <= 2);
+        assert!((after5[4].rect.width - (orig_w5.width - 20)).abs() <= 2);
+    }
+
+    #[test]
+    fn usecase_w7_through_w14_resize_never_moves_master_divider() {
+        for n in 7..=14 {
+            let mut engine = TesseraEngine::new(
+                vec![mon(1, 0, 0, 1920, 1040, true)],
+                &default_workspaces(),
+                EngineConfig::default(),
+            );
+            let mut init_cmds = Vec::new();
+            for id in 1..=n {
+                init_cmds = engine.add_window(&win(id, "term.exe", 1));
+            }
+            let init = extract_placements(&init_cmds);
+            let orig_master_right = init[0].rect.right();
+            let orig_stack_x = init[1].rect.x;
+
+            // Every window in W7..W14 resized vertically (+40px height) must NEVER shift the
+            // Master<->Stack vertical divider!
+            for (idx, p) in init.iter().enumerate().take(n as usize).skip(6) {
+                let r = p.rect;
+                let dragged = Rect::new(r.x, r.y, r.width, r.height + 40);
+                let cmds = engine.on_window_move_size_end(
+                    WindowId((idx + 1) as isize),
+                    MonitorId(1),
+                    Some(dragged),
+                    None,
+                );
+                let after = extract_placements(&cmds);
+                assert_eq!(
+                    after[0].rect.right(),
+                    orig_master_right,
+                    "n={n}, W{} moved master divider",
+                    idx + 1
+                );
+                assert_eq!(
+                    after[1].rect.x,
+                    orig_stack_x,
+                    "n={n}, W{} moved stack",
+                    idx + 1
+                );
+            }
+
+            // Resizing W1's bottom edge down by 60px adjusts hero/tail split cleanly
+            let r0 = init[0].rect;
+            let dragged_w1 = Rect::new(r0.x, r0.y, r0.width, r0.height + 60);
+            let cmds_w1 =
+                engine.on_window_move_size_end(WindowId(1), MonitorId(1), Some(dragged_w1), None);
+            let after_w1 = extract_placements(&cmds_w1);
+            assert_eq!(
+                after_w1[0].rect.right(),
+                orig_master_right,
+                "n={n}: W1 vertical resize kept divider"
+            );
+            assert!(
+                after_w1[0].rect.height > r0.height + 40,
+                "n={n}: W1 grew vertically"
+            );
+        }
     }
 }

@@ -73,17 +73,20 @@ function splitPair(area, gap, splitTopBottom, ratio) {
     }
 }
 
-function splitBalanced(area, count, gap, splitTopBottom, out) {
+function splitBalanced(area, count, gap, splitTopBottom, splits, nodeIdx, out) {
     if (count <= 0) return;
     if (count === 1) {
         out.push(area);
         return;
     }
     var mid = Math.floor(count / 2);
-    var ratio = mid / count;
-    var pair = splitPair(area, gap, splitTopBottom, ratio);
-    splitBalanced(pair[0], mid, gap, !splitTopBottom, out);
-    splitBalanced(pair[1], count - mid, gap, !splitTopBottom, out);
+    var defaultRatio = mid / count;
+    var r = (splits && splits.length > nodeIdx && isFinite(splits[nodeIdx]) && splits[nodeIdx] > 0)
+        ? clamp(splits[nodeIdx], MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)
+        : defaultRatio;
+    var pair = splitPair(area, gap, splitTopBottom, r);
+    splitBalanced(pair[0], mid, gap, !splitTopBottom, splits, nodeIdx * 2 + 1, out);
+    splitBalanced(pair[1], count - mid, gap, !splitTopBottom, splits, nodeIdx * 2 + 2, out);
 }
 
 function splitDwindle(area, count, gap, splitTopBottom, splits, out) {
@@ -150,13 +153,19 @@ function computeTesseraLayout(workArea, count, params) {
     }
 
     var masterRects = [];
+    var mSplits = params.masterSplits || [];
     if (part.masters.length >= 3 && (params.masterCount || 1) === 1) {
-        // Keep hero Master (W1) at 50%; balance overflow windows (W6, W7, W8, ...) fairly.
-        var mPair = splitPair(masterArea, inner, splitTopBottom, 0.5);
+        // Keep hero Master (W1) at mSplits[0] (default 50%); balance overflow windows (W7..W14+)
+        // with heap-indexed splits (root tail = 1, children = 2*i+1 / 2*i+2).
+        var heroR = (mSplits.length > 0 && isFinite(mSplits[0]) && mSplits[0] > 0)
+            ? clamp(mSplits[0], MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)
+            : 0.5;
+        var mPair = splitPair(masterArea, inner, splitTopBottom, heroR);
         masterRects.push(mPair[0]);
-        splitBalanced(mPair[1], part.masters.length - 1, inner, !splitTopBottom, masterRects);
+        splitBalanced(mPair[1], part.masters.length - 1, inner, !splitTopBottom, mSplits, 1, masterRects);
     } else {
-        splitDwindle(masterArea, part.masters.length, inner, splitTopBottom, [], masterRects);
+        var heroSlice = (mSplits.length > 0 && isFinite(mSplits[0]) && mSplits[0] > 0) ? [mSplits[0]] : [];
+        splitDwindle(masterArea, part.masters.length, inner, splitTopBottom, heroSlice, masterRects);
     }
 
     var stackRects = [];
@@ -289,7 +298,9 @@ if (typeof workspace !== "undefined") {
                     masterRatio: config.masterRatio,
                     masterCount: 1,
                     dragSplitMaster: false,
-                    stackSplits: []
+                    stackSplits: [],
+                    masterSplits: [],
+                    lastMasterLen: 0
                 };
             }
             return workspaceStates[key];
@@ -347,6 +358,11 @@ if (typeof workspace !== "undefined") {
                 st.masterCount = 1;
                 st.dragSplitMaster = false;
             }
+            var curMasterLen = partitionMasterStack(st.masterCount, wins.length).masters.length;
+            if (st.lastMasterLen !== curMasterLen) {
+                st.masterSplits = [];
+                st.lastMasterLen = curMasterLen;
+            }
             var area = workspace.clientArea(KWin.MaximizeArea, output, desktop);
             var rects = computeTesseraLayout(
                 { x: area.x, y: area.y, width: area.width, height: area.height },
@@ -358,7 +374,8 @@ if (typeof workspace !== "undefined") {
                     masterCount: st.masterCount,
                     orientation: ORIENTATIONS[st.orientationIdx],
                     monocle: st.monocle,
-                    stackSplits: st.stackSplits
+                    stackSplits: st.stackSplits,
+                    masterSplits: st.masterSplits
                 }
             );
             for (var i = 0; i < wins.length; i++) {
@@ -439,6 +456,87 @@ if (typeof workspace !== "undefined") {
             st.masterCount = 1;
             st.dragSplitMaster = false;
             st.stackSplits = [];
+            st.masterSplits = [];
+            st.lastMasterLen = 0;
+        }
+
+        function collectBalancedMasterNodes(indices, rects, inner, splitTb, nodeIdx, splits, targetWinIdx, oldRect, out) {
+            if (indices.length <= 1) return;
+            var mid = Math.floor(indices.length / 2);
+            var left = indices.slice(0, mid);
+            var right = indices.slice(mid);
+            var allRects = indices.map(function (i) { return rects[i]; });
+            var leftRects = left.map(function (i) { return rects[i]; });
+            var rightRects = right.map(function (i) { return rects[i]; });
+            var avail = rectGroupSpan(allRects, splitTb, inner);
+            var curR = (splits && splits.length > nodeIdx && isFinite(splits[nodeIdx]) && splits[nodeIdx] > 0)
+                ? splits[nodeIdx]
+                : (mid / indices.length);
+            if (left.indexOf(targetWinIdx) !== -1) {
+                var maxEnd = -Infinity;
+                for (var a = 0; a < leftRects.length; a++) {
+                    var ae = splitTb ? (leftRects[a].y + leftRects[a].height) : (leftRects[a].x + leftRects[a].width);
+                    if (ae > maxEnd) maxEnd = ae;
+                }
+                var myEnd = splitTb ? (oldRect.y + oldRect.height) : (oldRect.x + oldRect.width);
+                if (Math.abs(myEnd - maxEnd) <= 2) {
+                    out.push({ nodeIdx: nodeIdx, axisTb: splitTb, avail: avail, curR: curR, trailing: true });
+                }
+                collectBalancedMasterNodes(left, rects, inner, !splitTb, nodeIdx * 2 + 1, splits, targetWinIdx, oldRect, out);
+            } else if (right.indexOf(targetWinIdx) !== -1) {
+                var minStart = Infinity;
+                for (var b = 0; b < rightRects.length; b++) {
+                    var bs = splitTb ? rightRects[b].y : rightRects[b].x;
+                    if (bs < minStart) minStart = bs;
+                }
+                var myStart = splitTb ? oldRect.y : oldRect.x;
+                if (Math.abs(myStart - minStart) <= 2) {
+                    out.push({ nodeIdx: nodeIdx, axisTb: splitTb, avail: avail, curR: curR, trailing: false });
+                }
+                collectBalancedMasterNodes(right, rects, inner, !splitTb, nodeIdx * 2 + 2, splits, targetWinIdx, oldRect, out);
+            }
+        }
+
+        function applyMasterTreeResize(st, orient, inner, rects, masterIndices, mPos, oldRect, actual) {
+            var firstTb = (orient === "MasterLeft" || orient === "MasterRight");
+            if (!st.masterSplits) st.masterSplits = [];
+            var allRects = masterIndices.map(function (i) { return rects[i]; });
+            var avail = rectGroupSpan(allRects, firstTb, inner);
+            var heroR = (st.masterSplits.length > 0 && isFinite(st.masterSplits[0]) && st.masterSplits[0] > 0)
+                ? st.masterSplits[0]
+                : 0.5;
+            var nodes = [];
+            if (mPos === 0) {
+                nodes.push({ nodeIdx: 0, axisTb: firstTb, avail: avail, curR: heroR, trailing: true });
+            } else {
+                var minTail = Infinity;
+                for (var k = 1; k < allRects.length; k++) {
+                    var s = firstTb ? allRects[k].y : allRects[k].x;
+                    if (s < minTail) minTail = s;
+                }
+                var myStart = firstTb ? oldRect.y : oldRect.x;
+                if (Math.abs(myStart - minTail) <= 2) {
+                    nodes.push({ nodeIdx: 0, axisTb: firstTb, avail: avail, curR: heroR, trailing: false });
+                }
+                if (masterIndices.length >= 3) {
+                    collectBalancedMasterNodes(masterIndices.slice(1), rects, inner, !firstTb, 1, st.masterSplits, masterIndices[mPos], oldRect, nodes);
+                }
+            }
+            var changed = false;
+            for (var n = 0; n < nodes.length; n++) {
+                var nd = nodes[n];
+                var deltas = rectEdgeDelta(oldRect, actual, nd.axisTb, nd.trailing);
+                if (Math.abs(deltas.d) < 4 || Math.abs(deltas.ld) < 4) continue;
+                var signedDelta = nd.trailing ? deltas.d : -deltas.d;
+                var next = nd.curR + (signedDelta / nd.avail);
+                if (!isFinite(next)) continue;
+                while (st.masterSplits.length <= nd.nodeIdx) {
+                    st.masterSplits.push(0.0);
+                }
+                st.masterSplits[nd.nodeIdx] = clamp(next, MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+                changed = true;
+            }
+            return changed;
         }
 
         function ensureStackSplits(st, stackLen) {
@@ -586,7 +684,8 @@ if (typeof workspace !== "undefined") {
                 masterCount: st.masterCount,
                 orientation: ORIENTATIONS[st.orientationIdx],
                 monocle: st.monocle,
-                stackSplits: st.stackSplits
+                stackSplits: st.stackSplits,
+                masterSplits: st.masterSplits
             };
             var rects = computeTesseraLayout(
                 { x: area.x, y: area.y, width: area.width, height: area.height },
@@ -622,43 +721,88 @@ if (typeof workspace !== "undefined") {
 
                     var primaryDominant = isHoriz ? (dw > dh) : (dh > dw);
                     var stackCanMoveMaster = false;
+                    var groupIndices = isMaster ? part.masters : part.stack;
+                    var minEdge = Infinity;
+                    var maxEdge = -Infinity;
+                    for (var g = 0; g < groupIndices.length; g++) {
+                        var gr = rects[groupIndices[g]];
+                        var gs = isHoriz ? gr.x : gr.y;
+                        var ge = isHoriz ? (gr.x + gr.width) : (gr.y + gr.height);
+                        if (gs < minEdge) minEdge = gs;
+                        if (ge > maxEdge) maxEdge = ge;
+                    }
+                    var touchesDivider = false;
+                    if (orient === "MasterLeft") {
+                        touchesDivider = isMaster
+                            ? (Math.abs((oldR.x + oldR.width) - maxEdge) <= 2)
+                            : (Math.abs(oldR.x - minEdge) <= 2);
+                    } else if (orient === "MasterRight") {
+                        touchesDivider = isMaster
+                            ? (Math.abs(oldR.x - minEdge) <= 2)
+                            : (Math.abs((oldR.x + oldR.width) - maxEdge) <= 2);
+                    } else if (orient === "MasterTop") {
+                        touchesDivider = isMaster
+                            ? (Math.abs((oldR.y + oldR.height) - maxEdge) <= 2)
+                            : (Math.abs(oldR.y - minEdge) <= 2);
+                    } else {
+                        touchesDivider = isMaster
+                            ? (Math.abs(oldR.y - minEdge) <= 2)
+                            : (Math.abs((oldR.y + oldR.height) - maxEdge) <= 2);
+                    }
+
+                    var masterMulti = part.masters.length >= 2;
+                    var strictMasterGuard = isMaster && !masterMulti;
 
                     if (orient === "MasterLeft") {
-                        sharedMoved = isMaster
+                        sharedMoved = touchesDivider && (strictMasterGuard
                             ? (Math.abs((cur.x + cur.width) - (refR.x + refR.width)) >= 4 && dw >= 4)
-                            : (Math.abs(cur.x - refR.x) >= 4
-                                && Math.abs((cur.x + cur.width) - (refR.x + refR.width)) < 4
-                                && dw >= 4 && primaryDominant);
+                            : (isMaster
+                                ? (Math.abs((cur.x + cur.width) - (refR.x + refR.width)) >= 4
+                                    && Math.abs(cur.x - refR.x) < 4 && dw >= 4 && primaryDominant)
+                                : (Math.abs(cur.x - refR.x) >= 4
+                                    && Math.abs((cur.x + cur.width) - (refR.x + refR.width)) < 4
+                                    && dw >= 4 && primaryDominant)));
                         stackCanMoveMaster = !isMaster && sharedMoved;
                         newMasterPx = isMaster
                             ? ((cur.x + cur.width) - usable.x)
                             : (cur.x - usable.x - effGap);
                     } else if (orient === "MasterRight") {
-                        sharedMoved = isMaster
+                        sharedMoved = touchesDivider && (strictMasterGuard
                             ? (Math.abs(cur.x - refR.x) >= 4 && dw >= 4)
-                            : (Math.abs((cur.x + cur.width) - (refR.x + refR.width)) >= 4
-                                && Math.abs(cur.x - refR.x) < 4
-                                && dw >= 4 && primaryDominant);
+                            : (isMaster
+                                ? (Math.abs(cur.x - refR.x) >= 4
+                                    && Math.abs((cur.x + cur.width) - (refR.x + refR.width)) < 4
+                                    && dw >= 4 && primaryDominant)
+                                : (Math.abs((cur.x + cur.width) - (refR.x + refR.width)) >= 4
+                                    && Math.abs(cur.x - refR.x) < 4
+                                    && dw >= 4 && primaryDominant)));
                         stackCanMoveMaster = !isMaster && sharedMoved;
                         newMasterPx = isMaster
                             ? ((usable.x + usable.width) - cur.x)
                             : ((usable.x + usable.width) - (cur.x + cur.width) - effGap);
                     } else if (orient === "MasterTop") {
-                        sharedMoved = isMaster
+                        sharedMoved = touchesDivider && (strictMasterGuard
                             ? (Math.abs((cur.y + cur.height) - (refR.y + refR.height)) >= 4 && dh >= 4)
-                            : (Math.abs(cur.y - refR.y) >= 4
-                                && Math.abs((cur.y + cur.height) - (refR.y + refR.height)) < 4
-                                && dh >= 4 && primaryDominant);
+                            : (isMaster
+                                ? (Math.abs((cur.y + cur.height) - (refR.y + refR.height)) >= 4
+                                    && Math.abs(cur.y - refR.y) < 4 && dh >= 4 && primaryDominant)
+                                : (Math.abs(cur.y - refR.y) >= 4
+                                    && Math.abs((cur.y + cur.height) - (refR.y + refR.height)) < 4
+                                    && dh >= 4 && primaryDominant)));
                         stackCanMoveMaster = !isMaster && sharedMoved;
                         newMasterPx = isMaster
                             ? ((cur.y + cur.height) - usable.y)
                             : (cur.y - usable.y - effGap);
                     } else {
-                        sharedMoved = isMaster
+                        sharedMoved = touchesDivider && (strictMasterGuard
                             ? (Math.abs(cur.y - refR.y) >= 4 && dh >= 4)
-                            : (Math.abs((cur.y + cur.height) - (refR.y + refR.height)) >= 4
-                                && Math.abs(cur.y - refR.y) < 4
-                                && dh >= 4 && primaryDominant);
+                            : (isMaster
+                                ? (Math.abs(cur.y - refR.y) >= 4
+                                    && Math.abs((cur.y + cur.height) - (refR.y + refR.height)) < 4
+                                    && dh >= 4 && primaryDominant)
+                                : (Math.abs((cur.y + cur.height) - (refR.y + refR.height)) >= 4
+                                    && Math.abs(cur.y - refR.y) < 4
+                                    && dh >= 4 && primaryDominant)));
                         stackCanMoveMaster = !isMaster && sharedMoved;
                         newMasterPx = isMaster
                             ? ((usable.y + usable.height) - cur.y)
@@ -668,11 +812,16 @@ if (typeof workspace !== "undefined") {
                     if (sharedMoved) {
                         st.masterRatio = clamp(newMasterPx / availP, MIN_MASTER_RATIO, MAX_MASTER_RATIO);
                     }
-                    if (!stackCanMoveMaster) {
+                    if (!stackCanMoveMaster && !sharedMoved) {
                         if (stackIdx !== -1 && part.stack.length === 5) {
                             applySymmetric5StackResize(st, orient, config.innerGap, rects, part.stack, stackIdx, refR, cur);
                         } else if (stackIdx !== -1 && part.stack.length >= 2) {
                             applyDwindleStackResize(st, orient, config.innerGap, rects, part.stack, stackIdx, refR, cur);
+                        } else if (isMaster && part.masters.length >= 2) {
+                            var mPos = part.masters.indexOf(idx);
+                            if (mPos !== -1) {
+                                applyMasterTreeResize(st, orient, config.innerGap, rects, part.masters, mPos, refR, cur);
+                            }
                         }
                     }
                 }
@@ -756,7 +905,8 @@ if (typeof workspace !== "undefined") {
                         masterCount: st.masterCount,
                         orientation: ORIENTATIONS[st.orientationIdx],
                         monocle: false,
-                        stackSplits: st.stackSplits
+                        stackSplits: st.stackSplits,
+                        masterSplits: st.masterSplits
                     }
                 );
                 targetIdx = findNeighborIndex(rects, idx, dir);
