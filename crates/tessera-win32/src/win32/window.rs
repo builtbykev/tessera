@@ -99,14 +99,10 @@ pub(crate) fn is_pending_toplevel(hwnd: HWND) -> bool {
             return false;
         }
         let class = get_window_class(hwnd);
-        if class.is_empty()
+        !(class.is_empty()
             || IGNORED_CLASSES
                 .iter()
-                .any(|&c| c.eq_ignore_ascii_case(&class))
-        {
-            return false;
-        }
-        true
+                .any(|&c| c.eq_ignore_ascii_case(&class)))
     }
 }
 

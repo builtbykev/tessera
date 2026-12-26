@@ -422,7 +422,7 @@ if (typeof workspace !== "undefined") {
                 w.interactiveMoveResizeStarted.connect(function () {
                     var g = w.frameGeometry;
                     if (g) {
-                        grabStart[winId(w)] = { width: g.width, height: g.height };
+                        grabStart[winId(w)] = { x: g.x, y: g.y, width: g.width, height: g.height };
                     }
                 });
             }
@@ -599,13 +599,13 @@ if (typeof workspace !== "undefined") {
             if (idx === -1) return;
 
             var oldR = rects[idx];
+            var refR = startSize ? startSize : oldR;
             var cur = w.frameGeometry;
-            var refW = startSize ? startSize.width : oldR.width;
-            var refH = startSize ? startSize.height : oldR.height;
-            var dw = Math.abs(cur.width - refW);
-            var dh = Math.abs(cur.height - refH);
+            var dw = Math.abs(cur.width - refR.width);
+            var dh = Math.abs(cur.height - refR.height);
 
-            // Resize: update masterRatio from the shared Master/Stack edge and/or independent stackSplits
+            // Resize: compare against pre-drag geometry (refR) so terminal font-cell rounding
+            // never triggers a false Master<->Stack resize or shifts unrelated borders.
             if (dw >= 4 || dh >= 4) {
                 var usable = insetRect(area, config.outerGap);
                 var orient = ORIENTATIONS[st.orientationIdx];
@@ -621,29 +621,29 @@ if (typeof workspace !== "undefined") {
 
                     if (orient === "MasterLeft") {
                         sharedMoved = isMaster
-                            ? Math.abs((cur.x + cur.width) - (oldR.x + oldR.width)) >= 4
-                            : Math.abs(cur.x - oldR.x) >= 4;
+                            ? Math.abs((cur.x + cur.width) - (refR.x + refR.width)) >= 4
+                            : Math.abs(cur.x - refR.x) >= 4;
                         newMasterPx = isMaster
                             ? ((cur.x + cur.width) - usable.x)
                             : (cur.x - usable.x - effGap);
                     } else if (orient === "MasterRight") {
                         sharedMoved = isMaster
-                            ? Math.abs(cur.x - oldR.x) >= 4
-                            : Math.abs((cur.x + cur.width) - (oldR.x + oldR.width)) >= 4;
+                            ? Math.abs(cur.x - refR.x) >= 4
+                            : Math.abs((cur.x + cur.width) - (refR.x + refR.width)) >= 4;
                         newMasterPx = isMaster
                             ? ((usable.x + usable.width) - cur.x)
                             : ((usable.x + usable.width) - (cur.x + cur.width) - effGap);
                     } else if (orient === "MasterTop") {
                         sharedMoved = isMaster
-                            ? Math.abs((cur.y + cur.height) - (oldR.y + oldR.height)) >= 4
-                            : Math.abs(cur.y - oldR.y) >= 4;
+                            ? Math.abs((cur.y + cur.height) - (refR.y + refR.height)) >= 4
+                            : Math.abs(cur.y - refR.y) >= 4;
                         newMasterPx = isMaster
                             ? ((cur.y + cur.height) - usable.y)
                             : (cur.y - usable.y - effGap);
                     } else {
                         sharedMoved = isMaster
-                            ? Math.abs(cur.y - oldR.y) >= 4
-                            : Math.abs((cur.y + cur.height) - (oldR.y + oldR.height)) >= 4;
+                            ? Math.abs(cur.y - refR.y) >= 4
+                            : Math.abs((cur.y + cur.height) - (refR.y + refR.height)) >= 4;
                         newMasterPx = isMaster
                             ? ((usable.y + usable.height) - cur.y)
                             : ((usable.y + usable.height) - (cur.y + cur.height) - effGap);
@@ -653,9 +653,9 @@ if (typeof workspace !== "undefined") {
                         st.masterRatio = clamp(newMasterPx / availP, MIN_MASTER_RATIO, MAX_MASTER_RATIO);
                     }
                     if (stackIdx !== -1 && part.stack.length === 5) {
-                        applySymmetric5StackResize(st, orient, config.innerGap, rects, part.stack, stackIdx, oldR, cur);
+                        applySymmetric5StackResize(st, orient, config.innerGap, rects, part.stack, stackIdx, refR, cur);
                     } else if (stackIdx !== -1 && part.stack.length >= 2) {
-                        applyDwindleStackResize(st, orient, config.innerGap, rects, part.stack, stackIdx, oldR, cur);
+                        applyDwindleStackResize(st, orient, config.innerGap, rects, part.stack, stackIdx, refR, cur);
                     }
                 }
                 tileOutput(output, desktop);

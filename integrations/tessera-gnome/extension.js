@@ -44,6 +44,7 @@ export default class TesseraExtension extends Extension {
         this._firstFrameSeen = new WeakSet();
         this._idleIds = new Set();
         this._timeoutIds = new Set();
+        this._settleTimerId = null;
 
         // Keep all window-created/map/first-frame tiling strictly asynchronous via GLib idle/timers.
         // Synchronous move_resize_frame inside window-created or window_group child-added crashes
@@ -123,6 +124,7 @@ export default class TesseraExtension extends Extension {
     }
 
     disable() {
+        this._settleTimerId = null;
         for (const id of this._idleIds)
             GLib.Source.remove(id);
         this._idleIds.clear();
@@ -177,8 +179,21 @@ export default class TesseraExtension extends Extension {
 
     _scheduleSettle(win) {
         this._scheduleTile(() => this._tileWindowTarget(win, false));
-        this._scheduleDelayedTile(120, () => this._tileWindowTarget(win, true));
-        this._scheduleDelayedTile(300, () => this._tileWindowTarget(win, true));
+        // Debounce delayed settle so opening windows snap once cleanly instead of wobbling.
+        if (this._settleTimerId !== null && this._timeoutIds.has(this._settleTimerId)) {
+            GLib.Source.remove(this._settleTimerId);
+            this._timeoutIds.delete(this._settleTimerId);
+            this._settleTimerId = null;
+        }
+        const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 160, () => {
+            this._timeoutIds.delete(id);
+            if (this._settleTimerId === id)
+                this._settleTimerId = null;
+            this._tileActiveWorkspace(true);
+            return GLib.SOURCE_REMOVE;
+        });
+        this._timeoutIds.add(id);
+        this._settleTimerId = id;
     }
 
     _connect(obj, signal, callback) {
@@ -220,7 +235,6 @@ export default class TesseraExtension extends Extension {
                 id = 0;
             }
             this._scheduleTile(() => this._tileWindowTarget(win, false));
-            this._scheduleDelayedTile(150, () => this._tileWindowTarget(win, true));
         });
         const list = this._winSignals.get(win) ?? [];
         list.push([actor, id]);
