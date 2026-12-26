@@ -1,4 +1,4 @@
-// Tessera for KDE Plasma 6 (KWin Wayland & X11)
+// Tessera for KDE Plasma 6 (KWin Wayland)
 // Security-first Master-Stack + Dwindle tiling script.
 // Zero root privileges, zero network ports, zero shell execution, zero keylogger hooks.
 // Licensed under MIT OR Apache-2.0.

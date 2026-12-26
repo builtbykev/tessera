@@ -1,4 +1,4 @@
-# Tessera for KDE Plasma 6 (Wayland & X11)
+# Tessera for KDE Plasma 6 (Wayland)
 
 Native KWin 6 tiling script implementing the exact same Master-Stack + Dwindle layout logic as Tessera on Windows.
 
@@ -7,7 +7,9 @@ Native KWin 6 tiling script implementing the exact same Master-Stack + Dwindle l
 
 ## Install
 
-Download `tessera-kwin.kwinscript` from [Releases](https://github.com/builtbykev/tessera/releases), then install it:
+Install directly from the [KDE Store](https://store.kde.org/p/2385378/) (*System Settings → Window Management → KWin Scripts → Get New...* → **Tessera**).
+
+Or download `tessera-kwin.kwinscript` from [Releases](https://github.com/builtbykev/tessera/releases), then install it:
 
 ```bash
 kpackagetool6 -t KWin/Script -i tessera-kwin.kwinscript
