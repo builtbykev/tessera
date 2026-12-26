@@ -1,9 +1,0 @@
-{
-    "uuid": "tessera@builtbykev",
-    "name": "Tessera",
-    "description": "Security-first Master-Stack & Dwindle tiling for GNOME Shell (no root, no ports, no shell execution).",
-    "shell-version": ["45", "46", "47", "48", "49"],
-    "settings-schema": "org.gnome.shell.extensions.tessera",
-    "url": "https://github.com/builtbykev/tessera",
-    "version": 9
-}

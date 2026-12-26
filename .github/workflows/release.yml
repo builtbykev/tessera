@@ -58,21 +58,3 @@ jobs:
           files: |
             tessera-kwin.kwinscript
             SHA256SUMS-kwin.txt
-
-  release-gnome:
-    name: Package & Publish GNOME Shell Extension
-    runs-on: ubuntu-latest
-    needs: release-kwin
-    steps:
-      - uses: actions/checkout@v7
-      - name: Compile GSettings schema & package extension
-        run: |
-          glib-compile-schemas integrations/tessera-gnome/schemas
-          (cd integrations/tessera-gnome && zip -r ../../tessera-gnome.shell-extension.zip metadata.json layout.js extension.js prefs.js schemas)
-          sha256sum tessera-gnome.shell-extension.zip > SHA256SUMS-gnome.txt
-      - name: Attach GNOME Shell extension to release
-        uses: softprops/action-gh-release@v3
-        with:
-          files: |
-            tessera-gnome.shell-extension.zip
-            SHA256SUMS-gnome.txt

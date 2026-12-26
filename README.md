@@ -4,7 +4,7 @@ A lightweight Master-Stack, Dwindle, and Monocle tiling window manager for Windo
 
 [![CI](https://github.com/builtbykev/tessera/actions/workflows/ci.yml/badge.svg)](https://github.com/builtbykev/tessera/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![Platform: Windows & Linux](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20KDE%206%20%7C%20GNOME%2045+-0078D6.svg)](#installation)
+[![Platform: Windows & Linux](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20KDE%206-0078D6.svg)](#installation)
 [![Built with Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
 
 Declarative config, no open ports, no global keyboard hooks, and crash-safe window recovery.
@@ -49,16 +49,6 @@ kpackagetool6 -t KWin/Script -i tessera-kwin.kwinscript
 
 Enable **Tessera** in *System Settings → Window Management → KWin Scripts* (see [integrations/tessera-kwin/README.md](integrations/tessera-kwin/README.md)).
 
-### GNOME Shell 45+ (Fedora Workstation & Ubuntu)
-
-Download `tessera-gnome.shell-extension.zip` from [Releases](https://github.com/builtbykev/tessera/releases), then run:
-
-```bash
-gnome-extensions install --force tessera-gnome.shell-extension.zip
-```
-
-Log out/in on Wayland and enable **Tessera** in the *Extensions* app (see [integrations/tessera-gnome/README.md](integrations/tessera-gnome/README.md)).
-
 ## Layout Modes
 
 ```text
@@ -92,7 +82,7 @@ Log out/in on Wayland and enable **Tessera** in the *Extensions* app (see [integ
 **Workspaces & Displays**
 - Workspaces `1`-`4` enabled (`5`-`9` commented out, up to 32 supported) with `hide` or `minimize` mode (Windows).
 - Multi-monitor with `PerMonitorV2` DPI scaling and live display-change handling.
-- App coverage for UWP/WinUI windows on Windows and native Wayland windows on KDE & GNOME.
+- App coverage for UWP/WinUI windows on Windows and native Wayland windows on KDE Plasma 6.
 - Window rules by process, class, or title (`ignore`, `float`, `workspace`) using ReDoS-safe wildcards.
 
 **Config & Safety**
