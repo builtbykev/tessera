@@ -309,6 +309,8 @@ export default class TesseraExtension extends Extension {
                 st.masterCount = 1;
                 st.dragSplitMaster = false;
                 st.stackSplits = [];
+                st.masterSplits = [];
+                st.lastMasterLen = 0;
             }
             this._tileActiveWorkspace(false);
         });
@@ -330,6 +332,8 @@ export default class TesseraExtension extends Extension {
                 masterCount: 1,
                 dragSplitMaster: false,
                 stackSplits: [],
+                masterSplits: [],
+                lastMasterLen: 0,
             });
         }
         return this._wsState.get(key);
@@ -390,6 +394,7 @@ export default class TesseraExtension extends Extension {
                 orientation: orient,
                 monocle: st.monocle,
                 stackSplits: st.stackSplits,
+                masterSplits: st.masterSplits,
             }
         );
         return {area, outer, inner, orient, effRatio, rects};
@@ -424,6 +429,11 @@ export default class TesseraExtension extends Extension {
             if (st.dragSplitMaster && wins.length <= 2) {
                 st.masterCount = 1;
                 st.dragSplitMaster = false;
+            }
+            const curMasterLen = partitionMasterStack(st.masterCount, wins.length).masters.length;
+            if (st.lastMasterLen !== curMasterLen) {
+                st.masterSplits = [];
+                st.lastMasterLen = curMasterLen;
             }
             const {area, outer, rects} = this._computeRects(ws, monIdx, wins, st);
 
@@ -510,32 +520,93 @@ export default class TesseraExtension extends Extension {
 
         const st = this._stateFor(ws.index(), monIdx);
         const {area, inner, outer, orient, rects} = this._computeRects(ws, monIdx, wins, st);
-        const ref = start ?? rects[idx];
+        const oldR = rects[idx];
+        const ref = start ?? oldR;
         const cur = win.get_frame_rect();
+        const dw = Math.abs(cur.width - ref.width);
+        const dh = Math.abs(cur.height - ref.height);
 
-        if (Math.abs(cur.width - ref.width) >= 4 || Math.abs(cur.height - ref.height) >= 4) {
+        if (dw >= 4 || dh >= 4) {
             const usable = insetRect(area, outer);
             const part = partitionMasterStack(st.masterCount, wins.length);
             const isMaster = part.masters.includes(idx);
+            const stackIdx = part.stack.indexOf(idx);
             if (part.stack.length > 0) {
                 const isHoriz = orient === 'MasterLeft' || orient === 'MasterRight';
-                for (const w of wins) {
-                    const prev = this._minSizes.get(w.get_id());
-                    if (!prev)
-                        continue;
-                    if (isHoriz)
-                        prev.w = 0;
-                    else
-                        prev.h = 0;
-                    if (prev.w === 0 && prev.h === 0)
-                        this._minSizes.delete(w.get_id());
+                const effGap = clamp(inner, 0, Math.max(0, (isHoriz ? usable.width : usable.height) - 2));
+                const availP = Math.max(2, (isHoriz ? usable.width : usable.height) - effGap);
+                const primaryDominant = isHoriz ? dw > dh : dh > dw;
+                const group = isMaster ? part.masters : part.stack;
+                let minEdge = Infinity;
+                let maxEdge = -Infinity;
+                for (const gi of group) {
+                    const gr = rects[gi];
+                    const gs = isHoriz ? gr.x : gr.y;
+                    const ge = isHoriz ? gr.x + gr.width : gr.y + gr.height;
+                    if (gs < minEdge)
+                        minEdge = gs;
+                    if (ge > maxEdge)
+                        maxEdge = ge;
                 }
-                const availP = isHoriz
-                    ? Math.max(2, usable.width - inner)
-                    : Math.max(2, usable.height - inner);
-                const actP = isHoriz ? cur.width : cur.height;
-                const newMasterPx = isMaster ? actP : availP - actP;
-                st.masterRatio = clamp(newMasterPx / availP, MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+                const strictMaster = isMaster && part.masters.length < 2;
+                let touchesDivider = false;
+                let sharedMoved = false;
+                let newMasterPx = 0;
+
+                if (orient === 'MasterLeft') {
+                    touchesDivider = isMaster
+                        ? Math.abs(oldR.x + oldR.width - maxEdge) <= 2
+                        : Math.abs(oldR.x - minEdge) <= 2;
+                    sharedMoved = touchesDivider && (strictMaster
+                        ? Math.abs(cur.x + cur.width - (ref.x + ref.width)) >= 4 && dw >= 4
+                        : isMaster
+                            ? Math.abs(cur.x + cur.width - (ref.x + ref.width)) >= 4 && Math.abs(cur.x - ref.x) < 4 && dw >= 4 && primaryDominant
+                            : Math.abs(cur.x - ref.x) >= 4 && Math.abs(cur.x + cur.width - (ref.x + ref.width)) < 4 && dw >= 4 && primaryDominant);
+                    newMasterPx = isMaster ? cur.x + cur.width - usable.x : cur.x - usable.x - effGap;
+                } else if (orient === 'MasterRight') {
+                    touchesDivider = isMaster
+                        ? Math.abs(oldR.x - minEdge) <= 2
+                        : Math.abs(oldR.x + oldR.width - maxEdge) <= 2;
+                    sharedMoved = touchesDivider && (strictMaster
+                        ? Math.abs(cur.x - ref.x) >= 4 && dw >= 4
+                        : isMaster
+                            ? Math.abs(cur.x - ref.x) >= 4 && Math.abs(cur.x + cur.width - (ref.x + ref.width)) < 4 && dw >= 4 && primaryDominant
+                            : Math.abs(cur.x + cur.width - (ref.x + ref.width)) >= 4 && Math.abs(cur.x - ref.x) < 4 && dw >= 4 && primaryDominant);
+                    newMasterPx = isMaster ? usable.x + usable.width - cur.x : usable.x + usable.width - (cur.x + cur.width) - effGap;
+                } else if (orient === 'MasterTop') {
+                    touchesDivider = isMaster
+                        ? Math.abs(oldR.y + oldR.height - maxEdge) <= 2
+                        : Math.abs(oldR.y - minEdge) <= 2;
+                    sharedMoved = touchesDivider && (strictMaster
+                        ? Math.abs(cur.y + cur.height - (ref.y + ref.height)) >= 4 && dh >= 4
+                        : isMaster
+                            ? Math.abs(cur.y + cur.height - (ref.y + ref.height)) >= 4 && Math.abs(cur.y - ref.y) < 4 && dh >= 4 && primaryDominant
+                            : Math.abs(cur.y - ref.y) >= 4 && Math.abs(cur.y + cur.height - (ref.y + ref.height)) < 4 && dh >= 4 && primaryDominant);
+                    newMasterPx = isMaster ? cur.y + cur.height - usable.y : cur.y - usable.y - effGap;
+                } else {
+                    touchesDivider = isMaster
+                        ? Math.abs(oldR.y - minEdge) <= 2
+                        : Math.abs(oldR.y + oldR.height - maxEdge) <= 2;
+                    sharedMoved = touchesDivider && (strictMaster
+                        ? Math.abs(cur.y - ref.y) >= 4 && dh >= 4
+                        : isMaster
+                            ? Math.abs(cur.y - ref.y) >= 4 && Math.abs(cur.y + cur.height - (ref.y + ref.height)) < 4 && dh >= 4 && primaryDominant
+                            : Math.abs(cur.y + cur.height - (ref.y + ref.height)) >= 4 && Math.abs(cur.y - ref.y) < 4 && dh >= 4 && primaryDominant);
+                    newMasterPx = isMaster ? usable.y + usable.height - cur.y : usable.y + usable.height - (cur.y + cur.height) - effGap;
+                }
+
+                if (sharedMoved) {
+                    this._clearAxisMinSizes(wins, isHoriz);
+                    st.masterRatio = clamp(newMasterPx / availP, MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+                } else if (stackIdx !== -1 && part.stack.length === 5) {
+                    this._applySymmetric5StackResize(st, wins, orient, inner, rects, part.stack, stackIdx, ref, cur);
+                } else if (stackIdx !== -1 && part.stack.length >= 2) {
+                    this._applyDwindleStackResize(st, wins, orient, inner, rects, part.stack, stackIdx, ref, cur);
+                } else if (isMaster && part.masters.length >= 2) {
+                    const mPos = part.masters.indexOf(idx);
+                    if (mPos !== -1)
+                        this._applyMasterTreeResize(st, wins, orient, inner, rects, part.masters, mPos, ref, cur);
+                }
             }
             this._tileWorkspaceMonitor(ws, monIdx, false);
             return;
@@ -568,6 +639,169 @@ export default class TesseraExtension extends Extension {
             }
         }
         this._tileWorkspaceMonitor(ws, monIdx, false);
+    }
+
+    _clearAxisMinSizes(wins, isHoriz) {
+        for (const w of wins) {
+            const prev = this._minSizes.get(w.get_id());
+            if (!prev)
+                continue;
+            if (isHoriz)
+                prev.w = 0;
+            else
+                prev.h = 0;
+            if (prev.w === 0 && prev.h === 0)
+                this._minSizes.delete(w.get_id());
+        }
+    }
+
+    _groupSpan(list, alongTb, inner) {
+        let lo = Infinity;
+        let hi = -Infinity;
+        for (const r of list) {
+            const s = alongTb ? r.y : r.x;
+            const e = alongTb ? r.y + r.height : r.x + r.width;
+            if (s < lo)
+                lo = s;
+            if (e > hi)
+                hi = e;
+        }
+        return Math.max(2, hi - lo - inner);
+    }
+
+    _edgeDelta(oldR, actual, alongTb, trailing) {
+        if (alongTb) {
+            return {
+                d: trailing ? actual.y + actual.height - (oldR.y + oldR.height) : oldR.y - actual.y,
+                ld: actual.height - oldR.height,
+            };
+        }
+        return {
+            d: trailing ? actual.x + actual.width - (oldR.x + oldR.width) : oldR.x - actual.x,
+            ld: actual.width - oldR.width,
+        };
+    }
+
+    _updateStackSplit(st, wins, stackLen, splitIdx, deltas, avail, axisTb, fromLen) {
+        if (Math.abs(deltas.d) < 4 || Math.abs(deltas.ld) < 4)
+            return false;
+        const needed = Math.max(0, stackLen - 1);
+        if (!st.stackSplits || st.stackSplits.length !== needed)
+            st.stackSplits = Array.from({length: needed}, () => 0.5);
+        const ratio = fromLen !== null
+            ? fromLen / avail
+            : st.stackSplits[splitIdx] - deltas.d / avail;
+        if (!Number.isFinite(ratio))
+            return false;
+        this._clearAxisMinSizes(wins, !axisTb);
+        st.stackSplits[splitIdx] = clamp(ratio, MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+        return true;
+    }
+
+    _applySymmetric5StackResize(st, wins, orient, inner, rects, stackIndices, stackIdx, oldR, cur) {
+        const tb = orient === 'MasterLeft' || orient === 'MasterRight';
+        const [r0, r1, r2, r3, r4] = stackIndices.map(i => rects[i]);
+        const fullMain = this._groupSpan([r0, r1, r2, r3, r4], tb, inner);
+        const gridCross = this._groupSpan([r1, r2, r3, r4], !tb, inner);
+        const leadingMain = this._groupSpan([r1, r4], tb, inner);
+        const trailingMain = this._groupSpan([r2, r3], tb, inner);
+        const actMain = tb ? cur.height : cur.width;
+        const actCross = tb ? cur.width : cur.height;
+
+        if (stackIdx >= 0 && stackIdx <= 2) {
+            const t0 = stackIdx === 0;
+            this._updateStackSplit(st, wins, 5, 0, this._edgeDelta(oldR, cur, tb, t0), fullMain, tb, t0 ? actMain : null);
+        }
+        if (stackIdx >= 1 && stackIdx <= 4) {
+            const t1 = stackIdx === 1 || stackIdx === 4;
+            this._updateStackSplit(st, wins, 5, 1, this._edgeDelta(oldR, cur, !tb, t1), gridCross, !tb, t1 ? actCross : null);
+        }
+        if (stackIdx === 2)
+            this._updateStackSplit(st, wins, 5, 2, this._edgeDelta(oldR, cur, tb, true), trailingMain, tb, actMain);
+        else if (stackIdx === 3)
+            this._updateStackSplit(st, wins, 5, 2, this._edgeDelta(oldR, cur, tb, false), trailingMain, tb, null);
+        else if (stackIdx === 1)
+            this._updateStackSplit(st, wins, 5, 3, this._edgeDelta(oldR, cur, tb, true), leadingMain, tb, actMain);
+        else if (stackIdx === 4)
+            this._updateStackSplit(st, wins, 5, 3, this._edgeDelta(oldR, cur, tb, false), leadingMain, tb, null);
+    }
+
+    _applyDwindleStackResize(st, wins, orient, inner, rects, stackIndices, stackIdx, oldR, cur) {
+        const count = stackIndices.length;
+        const firstTb = orient === 'MasterLeft' || orient === 'MasterRight';
+        const spanAt = depth => {
+            const tb = depth % 2 === 0 ? firstTb : !firstTb;
+            return this._groupSpan(stackIndices.slice(depth).map(i => rects[i]), tb, inner);
+        };
+        if (stackIdx + 1 < count) {
+            const tbEnd = stackIdx % 2 === 0 ? firstTb : !firstTb;
+            this._updateStackSplit(st, wins, count, stackIdx, this._edgeDelta(oldR, cur, tbEnd, true), spanAt(stackIdx), tbEnd, tbEnd ? cur.height : cur.width);
+        }
+        if (stackIdx > 0) {
+            const parent = stackIdx - 1;
+            const tbStart = parent % 2 === 0 ? firstTb : !firstTb;
+            this._updateStackSplit(st, wins, count, parent, this._edgeDelta(oldR, cur, tbStart, false), spanAt(parent), tbStart, null);
+        }
+    }
+
+    _collectBalancedMasterNodes(indices, rects, inner, splitTb, nodeIdx, splits, targetWinIdx, oldR, out) {
+        if (indices.length <= 1)
+            return;
+        const mid = Math.floor(indices.length / 2);
+        const left = indices.slice(0, mid);
+        const right = indices.slice(mid);
+        const avail = this._groupSpan(indices.map(i => rects[i]), splitTb, inner);
+        const curR = splits && splits.length > nodeIdx && Number.isFinite(splits[nodeIdx]) && splits[nodeIdx] > 0
+            ? splits[nodeIdx]
+            : mid / indices.length;
+        if (left.includes(targetWinIdx)) {
+            const maxEnd = Math.max(...left.map(i => (splitTb ? rects[i].y + rects[i].height : rects[i].x + rects[i].width)));
+            const myEnd = splitTb ? oldR.y + oldR.height : oldR.x + oldR.width;
+            if (Math.abs(myEnd - maxEnd) <= 2)
+                out.push({nodeIdx, axisTb: splitTb, avail, curR, trailing: true});
+            this._collectBalancedMasterNodes(left, rects, inner, !splitTb, nodeIdx * 2 + 1, splits, targetWinIdx, oldR, out);
+        } else if (right.includes(targetWinIdx)) {
+            const minStart = Math.min(...right.map(i => (splitTb ? rects[i].y : rects[i].x)));
+            const myStart = splitTb ? oldR.y : oldR.x;
+            if (Math.abs(myStart - minStart) <= 2)
+                out.push({nodeIdx, axisTb: splitTb, avail, curR, trailing: false});
+            this._collectBalancedMasterNodes(right, rects, inner, !splitTb, nodeIdx * 2 + 2, splits, targetWinIdx, oldR, out);
+        }
+    }
+
+    _applyMasterTreeResize(st, wins, orient, inner, rects, masterIndices, mPos, oldR, cur) {
+        const firstTb = orient === 'MasterLeft' || orient === 'MasterRight';
+        if (!st.masterSplits)
+            st.masterSplits = [];
+        const allRects = masterIndices.map(i => rects[i]);
+        const avail = this._groupSpan(allRects, firstTb, inner);
+        const heroR = st.masterSplits.length > 0 && Number.isFinite(st.masterSplits[0]) && st.masterSplits[0] > 0
+            ? st.masterSplits[0]
+            : 0.5;
+        const nodes = [];
+        if (mPos === 0) {
+            nodes.push({nodeIdx: 0, axisTb: firstTb, avail, curR: heroR, trailing: true});
+        } else {
+            const minTail = Math.min(...allRects.slice(1).map(r => (firstTb ? r.y : r.x)));
+            const myStart = firstTb ? oldR.y : oldR.x;
+            if (Math.abs(myStart - minTail) <= 2)
+                nodes.push({nodeIdx: 0, axisTb: firstTb, avail, curR: heroR, trailing: false});
+            if (masterIndices.length >= 3)
+                this._collectBalancedMasterNodes(masterIndices.slice(1), rects, inner, !firstTb, 1, st.masterSplits, masterIndices[mPos], oldR, nodes);
+        }
+        for (const nd of nodes) {
+            const deltas = this._edgeDelta(oldR, cur, nd.axisTb, nd.trailing);
+            if (Math.abs(deltas.d) < 4 || Math.abs(deltas.ld) < 4)
+                continue;
+            const signedDelta = nd.trailing ? deltas.d : -deltas.d;
+            const next = nd.curR + signedDelta / nd.avail;
+            if (!Number.isFinite(next))
+                continue;
+            this._clearAxisMinSizes(wins, !nd.axisTb);
+            while (st.masterSplits.length <= nd.nodeIdx)
+                st.masterSplits.push(0.0);
+            st.masterSplits[nd.nodeIdx] = clamp(next, MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+        }
     }
 
     _focusOrMove(dir, isMove) {
