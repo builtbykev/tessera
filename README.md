@@ -1,10 +1,10 @@
 # Tessera
 
-A lightweight Master-Stack, Dwindle, and Monocle tiling window manager for Windows and Linux.
+A lightweight Master-Stack, Dwindle, and Monocle tiling window manager for Windows, Linux (KDE Plasma 6), and macOS (experimental).
 
 [![CI](https://github.com/builtbykev/tessera/actions/workflows/ci.yml/badge.svg)](https://github.com/builtbykev/tessera/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![Platform: Windows & Linux](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20KDE%206-0078D6.svg)](#installation)
+[![Platform: Windows, KDE & macOS](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20KDE%206%20%7C%20macOS%20(exp)-0078D6.svg)](#installation)
 [![Built with Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
 
 Declarative config, no open ports, no global keyboard hooks, and crash-safe window recovery.
@@ -48,6 +48,19 @@ kpackagetool6 -t KWin/Script -i tessera-kwin.kwinscript
 ```
 
 Enable **Tessera** in *System Settings → Window Management → KWin Scripts* (see [integrations/tessera-kwin/README.md](integrations/tessera-kwin/README.md)).
+
+### macOS (Apple Silicon, Experimental)
+
+Built 100% in Rust using native Accessibility (`AXUIElement`) and Carbon `RegisterEventHotKey` (no `CGEventTap` keylogger, no root, no open ports). CI-compiled on `macos-latest` — community testing on real Apple hardware welcome.
+
+Download `tessera-macos-aarch64` from [Releases](https://github.com/builtbykev/tessera/releases), then run:
+
+```bash
+chmod +x tessera-macos-aarch64
+./tessera-macos-aarch64
+```
+
+Grant Accessibility permission when prompted (*System Settings → Privacy & Security → Accessibility*). Config lives at `~/.tessera/config.yaml` (`alt` = Option, `ctrl` = Control, `shift` = Shift, `win` = Command).
 
 ## Layout Modes
 

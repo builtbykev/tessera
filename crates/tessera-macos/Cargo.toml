@@ -1,0 +1,21 @@
+[package]
+name = "tessera-macos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Tessera for macOS: Security-first Master-Stack & Dwindle tiling window manager using AXUIElement and Carbon hotkeys."
+
+[[bin]]
+name = "tessera-macos"
+path = "src/main.rs"
+
+[dependencies]
+tessera-core = { path = "../tessera-core" }
+tessera-config = { path = "../tessera-config" }
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

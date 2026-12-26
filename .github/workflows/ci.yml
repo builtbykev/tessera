@@ -52,3 +52,19 @@ jobs:
         with:
           name: tessera-windows-x86_64
           path: target/x86_64-pc-windows-msvc/release/tessera.exe
+
+  build-macos:
+    name: Build & Test (macOS Apple Silicon, Experimental)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (macOS)
+        run: cargo clippy -p tessera-macos --all-targets
+      - name: Test (macOS)
+        run: cargo test -p tessera-macos --all-targets
+      - name: Build release binary (macOS)
+        run: cargo build --release -p tessera-macos --bin tessera-macos

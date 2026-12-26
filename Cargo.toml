@@ -5,6 +5,7 @@ members = [
     "crates/tessera-config",
     "crates/tessera-win32",
     "crates/tessera",
+    "crates/tessera-macos",
 ]
 
 [workspace.package]

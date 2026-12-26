@@ -58,3 +58,23 @@ jobs:
           files: |
             tessera-kwin.kwinscript
             SHA256SUMS-kwin.txt
+
+  release-macos:
+    name: Build & Publish macOS Binary (Experimental)
+    runs-on: macos-latest
+    needs: release-kwin
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build tessera-macos (Apple Silicon)
+        run: |
+          cargo build --release -p tessera-macos --bin tessera-macos
+          cp target/release/tessera-macos tessera-macos-aarch64
+          shasum -a 256 tessera-macos-aarch64 > SHA256SUMS-macos.txt
+      - name: Attach macOS binary to release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            tessera-macos-aarch64
+            SHA256SUMS-macos.txt
