@@ -9,6 +9,8 @@ A lightweight Master-Stack, Dwindle, and Monocle tiling window manager for Windo
 
 Declarative config, no open ports, no global keyboard hooks, and crash-safe window recovery.
 
+![Tessera tiling layout on KDE Plasma 6 Wayland](assets/preview.jpg)
+
 ## Why Tessera?
 
 Most tiling window managers trade simplicity or security for extra features. Tessera keeps things minimal:
