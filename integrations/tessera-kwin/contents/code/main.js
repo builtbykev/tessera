@@ -433,6 +433,118 @@ if (typeof workspace !== "undefined") {
             }
         }
 
+        function resetWorkspaceState(st) {
+            st.masterRatio = config.masterRatio;
+            st.masterCount = 1;
+            st.dragSplitMaster = false;
+            st.stackSplits = [];
+        }
+
+        function ensureStackSplits(st, stackLen) {
+            var needed = Math.max(0, stackLen - 1);
+            if (!st.stackSplits || st.stackSplits.length !== needed) {
+                st.stackSplits = [];
+                for (var i = 0; i < needed; i++) {
+                    st.stackSplits.push(0.5);
+                }
+            }
+        }
+
+        function rectGroupSpan(rects, alongTb, inner) {
+            var lo = Infinity;
+            var hi = -Infinity;
+            for (var i = 0; i < rects.length; i++) {
+                var r = rects[i];
+                var s = alongTb ? r.y : r.x;
+                var e = alongTb ? (r.y + r.height) : (r.x + r.width);
+                if (s < lo) lo = s;
+                if (e > hi) hi = e;
+            }
+            return Math.max(2, hi - lo - inner);
+        }
+
+        function rectEdgeDelta(oldRect, actual, alongTb, trailing) {
+            if (alongTb) {
+                return {
+                    d: trailing ? ((actual.y + actual.height) - (oldRect.y + oldRect.height)) : (oldRect.y - actual.y),
+                    ld: actual.height - oldRect.height
+                };
+            }
+            return {
+                d: trailing ? ((actual.x + actual.width) - (oldRect.x + oldRect.width)) : (oldRect.x - actual.x),
+                ld: actual.width - oldRect.width
+            };
+        }
+
+        function updateStackSplit(st, stackLen, splitIdx, deltas, avail, fromLen) {
+            if (Math.abs(deltas.d) < 4 || Math.abs(deltas.ld) < 4) return false;
+            ensureStackSplits(st, stackLen);
+            var ratio = (fromLen !== null)
+                ? (fromLen / avail)
+                : (st.stackSplits[splitIdx] - (deltas.d / avail));
+            if (!isFinite(ratio)) return false;
+            st.stackSplits[splitIdx] = clamp(ratio, MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+            return true;
+        }
+
+        function applySymmetric5StackResize(st, orient, inner, rects, stackIndices, stackIdx, oldRect, actual) {
+            var tb = (orient === "MasterLeft" || orient === "MasterRight");
+            var r0 = rects[stackIndices[0]];
+            var r1 = rects[stackIndices[1]];
+            var r2 = rects[stackIndices[2]];
+            var r3 = rects[stackIndices[3]];
+            var r4 = rects[stackIndices[4]];
+            var fullMain = rectGroupSpan([r0, r1, r2, r3, r4], tb, inner);
+            var gridCross = rectGroupSpan([r1, r2, r3, r4], !tb, inner);
+            var leadingMain = rectGroupSpan([r1, r4], tb, inner);
+            var trailingMain = rectGroupSpan([r2, r3], tb, inner);
+            var actMain = tb ? actual.height : actual.width;
+            var actCross = tb ? actual.width : actual.height;
+            var changed = false;
+
+            if (stackIdx >= 0 && stackIdx <= 2) {
+                var t0 = (stackIdx === 0);
+                changed = updateStackSplit(st, 5, 0, rectEdgeDelta(oldRect, actual, tb, t0), fullMain, t0 ? actMain : null) || changed;
+            }
+            if (stackIdx >= 1 && stackIdx <= 4) {
+                var t1 = (stackIdx === 1 || stackIdx === 4);
+                changed = updateStackSplit(st, 5, 1, rectEdgeDelta(oldRect, actual, !tb, t1), gridCross, t1 ? actCross : null) || changed;
+            }
+            if (stackIdx === 2) {
+                changed = updateStackSplit(st, 5, 2, rectEdgeDelta(oldRect, actual, tb, true), trailingMain, actMain) || changed;
+            } else if (stackIdx === 3) {
+                changed = updateStackSplit(st, 5, 2, rectEdgeDelta(oldRect, actual, tb, false), trailingMain, null) || changed;
+            } else if (stackIdx === 1) {
+                changed = updateStackSplit(st, 5, 3, rectEdgeDelta(oldRect, actual, tb, true), leadingMain, actMain) || changed;
+            } else if (stackIdx === 4) {
+                changed = updateStackSplit(st, 5, 3, rectEdgeDelta(oldRect, actual, tb, false), leadingMain, null) || changed;
+            }
+            return changed;
+        }
+
+        function applyDwindleStackResize(st, orient, inner, rects, stackIndices, stackIdx, oldRect, actual) {
+            var count = stackIndices.length;
+            var firstTb = (orient === "MasterLeft" || orient === "MasterRight");
+            var changed = false;
+            var spanAt = function (depth) {
+                var tb = (depth % 2 === 0) ? firstTb : !firstTb;
+                var list = [];
+                for (var k = depth; k < count; k++) list.push(rects[stackIndices[k]]);
+                return rectGroupSpan(list, tb, inner);
+            };
+            if (stackIdx + 1 < count) {
+                var tbEnd = (stackIdx % 2 === 0) ? firstTb : !firstTb;
+                var actLen = tbEnd ? actual.height : actual.width;
+                changed = updateStackSplit(st, count, stackIdx, rectEdgeDelta(oldRect, actual, tbEnd, true), spanAt(stackIdx), actLen) || changed;
+            }
+            if (stackIdx > 0) {
+                var parent = stackIdx - 1;
+                var tbStart = (parent % 2 === 0) ? firstTb : !firstTb;
+                changed = updateStackSplit(st, count, parent, rectEdgeDelta(oldRect, actual, tbStart, false), spanAt(parent), null) || changed;
+            }
+            return changed;
+        }
+
         function unregisterWindow(w) {
             if (!w) return;
             var id = winId(w);
@@ -442,9 +554,12 @@ if (typeof workspace !== "undefined") {
             var out = w.output || workspace.activeScreen;
             var st = getState(out, workspace.currentDesktop);
             var remaining = tiledWindowsFor(out, workspace.currentDesktop).length;
-            if (st.dragSplitMaster && remaining <= 2) {
+            if (remaining === 0) {
+                resetWorkspaceState(st);
+            } else if (st.dragSplitMaster && remaining <= 2) {
                 st.masterCount = 1;
                 st.dragSplitMaster = false;
+                st.stackSplits = [];
             }
             tileOutput(out, workspace.currentDesktop);
         }
@@ -490,39 +605,57 @@ if (typeof workspace !== "undefined") {
             var dw = Math.abs(cur.width - refW);
             var dh = Math.abs(cur.height - refH);
 
-            // Resize: update masterRatio only if the shared Master/Stack edge actually moved
+            // Resize: update masterRatio from the shared Master/Stack edge and/or independent stackSplits
             if (dw >= 4 || dh >= 4) {
                 var usable = insetRect(area, config.outerGap);
                 var orient = ORIENTATIONS[st.orientationIdx];
                 var part = partitionMasterStack(st.masterCount, wins.length);
                 var isMaster = part.masters.indexOf(idx) !== -1;
+                var stackIdx = part.stack.indexOf(idx);
                 if (part.stack.length > 0) {
                     var sharedMoved = false;
+                    var isHoriz = (orient === "MasterLeft" || orient === "MasterRight");
+                    var effGap = clamp(config.innerGap, 0, Math.max(0, (isHoriz ? usable.width : usable.height) - 2));
+                    var availP = Math.max(2, (isHoriz ? usable.width : usable.height) - effGap);
+                    var newMasterPx = 0;
+
                     if (orient === "MasterLeft") {
                         sharedMoved = isMaster
                             ? Math.abs((cur.x + cur.width) - (oldR.x + oldR.width)) >= 4
                             : Math.abs(cur.x - oldR.x) >= 4;
+                        newMasterPx = isMaster
+                            ? ((cur.x + cur.width) - usable.x)
+                            : (cur.x - usable.x - effGap);
                     } else if (orient === "MasterRight") {
                         sharedMoved = isMaster
                             ? Math.abs(cur.x - oldR.x) >= 4
                             : Math.abs((cur.x + cur.width) - (oldR.x + oldR.width)) >= 4;
+                        newMasterPx = isMaster
+                            ? ((usable.x + usable.width) - cur.x)
+                            : ((usable.x + usable.width) - (cur.x + cur.width) - effGap);
                     } else if (orient === "MasterTop") {
                         sharedMoved = isMaster
                             ? Math.abs((cur.y + cur.height) - (oldR.y + oldR.height)) >= 4
                             : Math.abs(cur.y - oldR.y) >= 4;
+                        newMasterPx = isMaster
+                            ? ((cur.y + cur.height) - usable.y)
+                            : (cur.y - usable.y - effGap);
                     } else {
                         sharedMoved = isMaster
                             ? Math.abs(cur.y - oldR.y) >= 4
                             : Math.abs((cur.y + cur.height) - (oldR.y + oldR.height)) >= 4;
+                        newMasterPx = isMaster
+                            ? ((usable.y + usable.height) - cur.y)
+                            : ((usable.y + usable.height) - (cur.y + cur.height) - effGap);
                     }
+
                     if (sharedMoved) {
-                        var isHoriz = (orient === "MasterLeft" || orient === "MasterRight");
-                        var availP = isHoriz
-                            ? Math.max(2, usable.width - config.innerGap)
-                            : Math.max(2, usable.height - config.innerGap);
-                        var actP = isHoriz ? cur.width : cur.height;
-                        var newMasterPx = isMaster ? actP : (availP - actP);
                         st.masterRatio = clamp(newMasterPx / availP, MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+                    }
+                    if (stackIdx !== -1 && part.stack.length === 5) {
+                        applySymmetric5StackResize(st, orient, config.innerGap, rects, part.stack, stackIdx, oldR, cur);
+                    } else if (stackIdx !== -1 && part.stack.length >= 2) {
+                        applyDwindleStackResize(st, orient, config.innerGap, rects, part.stack, stackIdx, oldR, cur);
                     }
                 }
                 tileOutput(output, desktop);

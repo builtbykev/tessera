@@ -379,8 +379,8 @@ fn build_tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
 const TIMER_SETTLE_ID: usize = 1;
 const SETTLE_CHECK_INTERVAL_MS: u32 = 200;
 const SETTLE_WINDOW_DURATION: Duration = Duration::from_secs(3);
-const SETTLE_MAX_CHECKS: u8 = 6;
-const SETTLE_DRIFT_THRESHOLD_PX: i32 = 16;
+const SETTLE_MAX_CHECKS: u8 = 15;
+const SETTLE_DRIFT_THRESHOLD_PX: i32 = 6;
 
 struct RuntimeState {
     engine: TesseraEngine,
@@ -452,14 +452,22 @@ impl RuntimeState {
             let Some((deadline, checks)) = self.settling_windows.get_mut(&id) else {
                 continue;
             };
-            if now >= *deadline || *checks >= SETTLE_MAX_CHECKS || !self.engine.contains_window(id)
-            {
+            if now >= *deadline || *checks >= SETTLE_MAX_CHECKS || !window::is_valid_window(id) {
                 to_remove.push(id);
                 continue;
             }
             *checks = checks.saturating_add(1);
 
             let hwnd = window::hwnd_from_id(id);
+            if !self.engine.contains_window(id) {
+                if let Some(info) = window::inspect_window(hwnd, self.self_elevated) {
+                    cmds.extend(self.engine.add_window(&info));
+                    if self.engine.contains_window(id) {
+                        *checks = 0;
+                    }
+                }
+                continue;
+            }
             if self.engine.is_auto_floated(id) {
                 if let Some(info) = window::inspect_window(hwnd, self.self_elevated) {
                     if !info.floating_hint {
@@ -661,6 +669,9 @@ impl RuntimeState {
                         if self.engine.contains_window(id) {
                             self.track_settling(id);
                         }
+                    } else if window::is_pending_toplevel(hwnd) {
+                        // Browser/UWP window may still be cloaked or 0x0 during cold start; retry briefly.
+                        self.track_settling(id);
                     }
                 } else if self.engine.is_auto_floated(id) {
                     if let Some(info) = window::inspect_window(hwnd, self.self_elevated) {
@@ -703,6 +714,9 @@ impl RuntimeState {
                             self.clear_focus_border();
                         }
                     } else {
+                        if window::is_pending_toplevel(hwnd) {
+                            self.track_settling(id);
+                        }
                         // Elevated/unmanaged window now has focus -> clear border on previous tile.
                         self.clear_focus_border();
                     }

@@ -114,11 +114,18 @@ impl Workspace {
         self.tiled.iter().chain(self.floating.iter()).copied()
     }
 
-    fn remove_window(&mut self, id: WindowId) -> bool {
+    fn remove_window(&mut self, id: WindowId, config: &EngineConfig) -> bool {
         let mut removed = false;
         if let Some(pos) = self.tiled.iter().position(|&w| w == id) {
             self.tiled.remove(pos);
-            if self.drag_split_master && self.tiled.len() <= 2 {
+            if self.tiled.is_empty() {
+                self.master_ratio = config
+                    .default_master_ratio
+                    .clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+                self.master_count = config.default_master_count.clamp(1, 8);
+                self.drag_split_master = false;
+                self.stack_splits.clear();
+            } else if self.drag_split_master && self.tiled.len() <= 2 {
                 self.master_count = 1;
                 self.drag_split_master = false;
             }
@@ -474,7 +481,7 @@ impl TesseraEngine {
 
         let ws_idx = managed.workspace_idx;
         if let Some(ws) = self.workspaces.get_mut(ws_idx) {
-            ws.remove_window(id);
+            ws.remove_window(id, &self.config);
         }
 
         let mut cmds = Vec::new();
@@ -667,7 +674,7 @@ impl TesseraEngine {
 
         if let Some(&target_ws_idx) = self.active_workspace_by_monitor.get(&new_monitor) {
             if target_ws_idx != src_ws_idx {
-                self.workspaces[src_ws_idx].remove_window(id);
+                self.workspaces[src_ws_idx].remove_window(id, &self.config);
                 self.workspaces[target_ws_idx].tiled.push(id);
                 self.workspaces[target_ws_idx].reset_stack_weights();
                 self.workspaces[target_ws_idx].focused = Some(id);
@@ -863,11 +870,8 @@ impl TesseraEngine {
 
                 let eff_gap = inner.clamp(0, (usable_primary - 2).max(0));
                 let avail_primary = (usable_primary - eff_gap).max(2);
-                let new_master_px = if is_master {
-                    actual_primary
-                } else {
-                    avail_primary.saturating_sub(actual_primary)
-                };
+                let new_master_px =
+                    shared_border_master_px(orientation, usable, actual, is_master, eff_gap);
                 let new_ratio = (new_master_px as f32) / (avail_primary as f32);
                 if new_ratio.is_finite() {
                     self.workspaces[ws_idx].master_ratio =
@@ -1639,7 +1643,7 @@ impl TesseraEngine {
         }
 
         let is_floating = self.windows.get(&win_id).is_some_and(|w| w.floating);
-        self.workspaces[src_idx].remove_window(win_id);
+        self.workspaces[src_idx].remove_window(win_id, &self.config);
 
         if is_floating {
             self.workspaces[target_idx].floating.push(win_id);
@@ -1842,6 +1846,36 @@ impl TesseraEngine {
         let placements = self.compute_monitor_placements(mon_id, ws_idx);
         if !placements.is_empty() {
             cmds.push(PlatformCommand::ApplyLayout(placements));
+        }
+    }
+}
+
+const fn shared_border_master_px(
+    orientation: Orientation,
+    usable: Rect,
+    actual: Rect,
+    is_master: bool,
+    eff_gap: i32,
+) -> i32 {
+    if is_master {
+        match orientation {
+            Orientation::MasterLeft => actual.right().saturating_sub(usable.x),
+            Orientation::MasterRight => usable.right().saturating_sub(actual.x),
+            Orientation::MasterTop => actual.bottom().saturating_sub(usable.y),
+            Orientation::MasterBottom => usable.bottom().saturating_sub(actual.y),
+        }
+    } else {
+        match orientation {
+            Orientation::MasterLeft => actual.x.saturating_sub(usable.x).saturating_sub(eff_gap),
+            Orientation::MasterRight => usable
+                .right()
+                .saturating_sub(actual.right())
+                .saturating_sub(eff_gap),
+            Orientation::MasterTop => actual.y.saturating_sub(usable.y).saturating_sub(eff_gap),
+            Orientation::MasterBottom => usable
+                .bottom()
+                .saturating_sub(actual.bottom())
+                .saturating_sub(eff_gap),
         }
     }
 }
@@ -3127,5 +3161,72 @@ mod tests {
         assert!((after[5].rect.height - (orig_w6.height - 80)).abs() <= 2);
         assert_eq!(after[3].rect, orig_w4);
         assert_eq!(after[4].rect, orig_w5);
+    }
+
+    #[test]
+    fn usecase_closing_all_tiled_windows_resets_resize_to_defaults() {
+        let mut engine = TesseraEngine::new(
+            vec![mon(1, 0, 0, 1920, 1040, true)],
+            &default_workspaces(),
+            EngineConfig::default(),
+        );
+        engine.add_window(&win(1, "a.exe", 1));
+        engine.add_window(&win(2, "b.exe", 1));
+        let default_cmds = engine.add_window(&win(3, "c.exe", 1));
+        let default_layout = extract_placements(&default_cmds);
+
+        // Heavily resize master & stack
+        engine.execute(Command::ResizeMaster(0.25));
+        let m = default_layout[0].rect;
+        let _ = engine.on_window_move_size_end(
+            WindowId(1),
+            MonitorId(1),
+            Some(Rect::new(m.x, m.y, m.width + 250, m.height)),
+            None,
+        );
+
+        // Close all tiled windows
+        engine.remove_window(WindowId(1));
+        engine.remove_window(WindowId(2));
+        engine.remove_window(WindowId(3));
+
+        // Opening fresh windows MUST restore exact default ratios
+        engine.add_window(&win(10, "x.exe", 1));
+        engine.add_window(&win(11, "y.exe", 1));
+        let fresh_cmds = engine.add_window(&win(12, "z.exe", 1));
+        let fresh_layout = extract_placements(&fresh_cmds);
+        assert_eq!(fresh_layout[0].rect, default_layout[0].rect);
+        assert_eq!(fresh_layout[1].rect, default_layout[1].rect);
+        assert_eq!(fresh_layout[2].rect, default_layout[2].rect);
+    }
+
+    #[test]
+    fn usecase_mouse_resize_nested_stack_left_edge_uses_shared_border() {
+        let mut engine = TesseraEngine::new(
+            vec![mon(1, 0, 0, 1920, 1040, true)],
+            &default_workspaces(),
+            EngineConfig::default(),
+        );
+        engine.add_window(&win(1, "master.exe", 1));
+        engine.add_window(&win(2, "top.exe", 1));
+        engine.add_window(&win(3, "bot_left.exe", 1));
+        let init_cmds = engine.add_window(&win(4, "bot_right.exe", 1));
+        let init = extract_placements(&init_cmds);
+        let orig_master = init[0].rect;
+        let orig_w3 = init[2].rect;
+
+        // Drag W3's left border (shared Master<->Stack edge) 100px left -> Master shrinks by 100px,
+        // NOT crushed to 85% from using W3's half-stack width!
+        let dragged_w3 = Rect::new(
+            orig_w3.x - 100,
+            orig_w3.y,
+            orig_w3.width + 100,
+            orig_w3.height,
+        );
+        let cmds =
+            engine.on_window_move_size_end(WindowId(3), MonitorId(1), Some(dragged_w3), None);
+        let after = extract_placements(&cmds);
+        assert!((after[0].rect.width - (orig_master.width - 100)).abs() <= 2);
+        assert!(after[1].rect.x < orig_w3.x);
     }
 }

@@ -63,6 +63,53 @@ pub(crate) fn id_from_hwnd(hwnd: HWND) -> WindowId {
     WindowId(hwnd.0 as isize)
 }
 
+pub(crate) fn is_valid_window(id: WindowId) -> bool {
+    let hwnd = hwnd_from_id(id);
+    // SAFETY: Read-only window validity check on `hwnd`.
+    unsafe { IsWindow(hwnd).as_bool() }
+}
+
+/// Fast check whether `hwnd` is an alive, unowned top-level window from another process that
+/// might finish initializing shortly (e.g., Firefox/Chrome cold start or a cloaked UWP app).
+pub(crate) fn is_pending_toplevel(hwnd: HWND) -> bool {
+    // SAFETY: Read-only Win32 queries on `hwnd`.
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+            if !owner.0.is_null() {
+                return false;
+            }
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_CHILD.0) != 0 {
+            return false;
+        }
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let is_tool = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+        let is_app = (ex_style & WS_EX_APPWINDOW.0) != 0;
+        let is_noactivate = (ex_style & WS_EX_NOACTIVATE.0) != 0;
+        if (is_tool && !is_app) || is_noactivate {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        let class = get_window_class(hwnd);
+        if class.is_empty()
+            || IGNORED_CLASSES
+                .iter()
+                .any(|&c| c.eq_ignore_ascii_case(&class))
+        {
+            return false;
+        }
+        true
+    }
+}
+
 pub(crate) fn monitor_of_window(hwnd: HWND) -> MonitorId {
     // SAFETY: `MonitorFromWindow` is safe on any HWND and returns a valid nearest HMONITOR.
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
