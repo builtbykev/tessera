@@ -13,28 +13,39 @@ body:
     id: version
     attributes:
       label: Tessera Version
-      description: Run `tessera --version` (or check the top of the system tray menu).
-      placeholder: "e.g. 0.1.4"
+      description: Check the release version (Windows `tessera --version` / tray menu, KDE Script settings, or macOS `tessera-macos --version`).
+      placeholder: "e.g. 0.3.0"
     validations:
       required: true
 
   - type: dropdown
-    id: windows_version
+    id: platform
     attributes:
-      label: Windows Version
+      label: Platform / OS
       options:
         - Windows 11 (24H2 / 25H2+)
         - Windows 11 (22H2 / 23H2)
         - Windows 10 (22H2)
+        - Linux — KDE Plasma 6 (Wayland)
+        - macOS — Apple Silicon (Experimental)
         - Other
     validations:
       required: true
 
   - type: input
+    id: os_detail
+    attributes:
+      label: OS / Distro Details (optional)
+      description: Include distro or macOS version if applicable (e.g. Fedora 41, macOS 15.3 / 26).
+      placeholder: "e.g. Fedora 41 / KDE Plasma 6.2 or macOS 15.3"
+    validations:
+      required: false
+
+  - type: input
     id: monitors
     attributes:
-      label: Monitor & DPI Setup
-      description: Number of monitors and Windows scaling percentages.
+      label: Monitor & Scaling Setup
+      description: Number of monitors, resolution, and display scaling.
       placeholder: "e.g. 2 monitors: 2560x1440 @ 100%, 1920x1080 @ 125%"
     validations:
       required: false
@@ -62,8 +73,8 @@ body:
   - type: textarea
     id: config
     attributes:
-      label: Relevant `config.yaml` (optional)
-      description: Paste any non-default settings if relevant (do not include personal paths or secrets).
+      label: Relevant Config / Settings (optional)
+      description: Paste any non-default `config.yaml` or KDE script settings if relevant (do not include personal paths or secrets).
       render: yaml
     validations:
       required: false

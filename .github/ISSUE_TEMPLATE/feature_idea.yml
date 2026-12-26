@@ -9,6 +9,18 @@ body:
         Tessera is strictly **security-first, offline, and minimalist**.
         Not all ideas will be accepted — ideas that introduce bloat, global keyboard hooks, network ports, or command execution are out of scope. Please read [CONTRIBUTING.md](https://github.com/builtbykev/tessera/blob/main/CONTRIBUTING.md) first.
 
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Target Platform
+      options:
+        - All platforms
+        - Windows 10/11
+        - Linux — KDE Plasma 6 (Wayland)
+        - macOS — Apple Silicon (Experimental)
+    validations:
+      required: true
+
   - type: textarea
     id: problem
     attributes:
@@ -31,9 +43,9 @@ body:
       label: Security & Minimalism Check
       description: Confirm your idea fits Tessera's core design constraints.
       options:
-        - label: Does NOT require Administrator privileges, DLL injection, or undocumented COM hacks.
+        - label: Does NOT require Administrator/root privileges, DLL injection, private OS APIs, or undocumented hacks.
           required: true
-        - label: Does NOT require global `WH_KEYBOARD_LL` keyboard hooks, open network/IPC ports, or executing external commands from `config.yaml`.
+        - label: Does NOT require global keylogger hooks (`WH_KEYBOARD_LL` / `CGEventTap`), open network/IPC ports, or executing external commands from config.
           required: true
         - label: Does NOT add UI bloat (no status bar, WebView, plugin runtime, or animations engine).
           required: true
