@@ -85,7 +85,7 @@ impl Drop for LockGuard {
 }
 
 struct ObserverEntry {
-    observer: CfOwned,
+    _observer: CfOwned,
     source: CFTypeRef,
 }
 
@@ -169,8 +169,13 @@ impl MacRuntime {
         if !source.is_null() {
             unsafe { CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes) };
         }
-        self.observers
-            .insert(pid, ObserverEntry { observer, source });
+        self.observers.insert(
+            pid,
+            ObserverEntry {
+                _observer: observer,
+                source,
+            },
+        );
     }
 
     fn sync_existing_windows(&mut self) {

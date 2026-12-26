@@ -1,5 +1,5 @@
 //! macOS Accessibility (`AXUIElement`) window management & discovery.
-//! Uses only public Apple APIs (zero private SkyLight/`_AXUIElementGetWindow` calls).
+//! Uses only public Apple APIs (zero private `SkyLight`/`_AXUIElementGetWindow` calls).
 
 use std::collections::HashMap;
 use std::ffi::c_void;
