@@ -654,8 +654,8 @@ impl Drop for SignalPipeGuard {
         if let Some(src) = &self.source {
             // SAFETY: Detaches signal pipe source from main run loop before invalidating.
             unsafe {
-                CFRunLoopRemoveSource(CFRunLoopGetCurrent(), src.as_ptr(), kCFRunLoopCommonModes)
-            };
+                CFRunLoopRemoveSource(CFRunLoopGetCurrent(), src.as_ptr(), kCFRunLoopCommonModes);
+            }
         }
         if let Some(f) = &self.fd_ref {
             // SAFETY: Invalidates `CFFileDescriptor` before closing `rd`.
