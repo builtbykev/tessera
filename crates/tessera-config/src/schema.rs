@@ -44,16 +44,125 @@ pub enum ConfigError {
     Hotkey(#[from] HotkeyParseError),
 }
 
+const MAX_STRING_BYTES: usize = 512;
+
+fn deserialize_bounded_vec<'de, D, T, const MAX: usize>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct BoundedVecVisitor<T, const MAX: usize>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>, const MAX: usize> serde::de::Visitor<'de>
+        for BoundedVecVisitor<T, MAX>
+    {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "a sequence with at most {MAX} items")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut out = Vec::new();
+            while let Some(item) = seq.next_element()? {
+                if out.len() >= MAX {
+                    return Err(serde::de::Error::custom(format!(
+                        "sequence exceeds maximum of {MAX} items"
+                    )));
+                }
+                out.push(item);
+            }
+            Ok(out)
+        }
+    }
+
+    d.deserialize_seq(BoundedVecVisitor::<T, MAX>(std::marker::PhantomData))
+}
+
+fn deserialize_bounded_string<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoundedStringVisitor;
+
+    impl serde::de::Visitor<'_> for BoundedStringVisitor {
+        type Value = String;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "a string of at most {MAX_STRING_BYTES} bytes")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
+            if v.len() > MAX_STRING_BYTES {
+                return Err(E::custom(format!(
+                    "string exceeds maximum of {MAX_STRING_BYTES} bytes"
+                )));
+            }
+            Ok(v.to_owned())
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<String, E> {
+            if v.len() > MAX_STRING_BYTES {
+                return Err(E::custom(format!(
+                    "string exceeds maximum of {MAX_STRING_BYTES} bytes"
+                )));
+            }
+            Ok(v)
+        }
+    }
+
+    d.deserialize_string(BoundedStringVisitor)
+}
+
+fn deserialize_bounded_opt_string<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptBoundedStringVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptBoundedStringVisitor {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "an optional string of at most {MAX_STRING_BYTES} bytes")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Option<String>, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Option<String>, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Option<String>, D2::Error> {
+            deserialize_bounded_string(deserializer).map(Some)
+        }
+    }
+
+    d.deserialize_option(OptBoundedStringVisitor)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     version: u32,
     #[serde(default)]
     general: RawGeneral,
+    #[serde(deserialize_with = "deserialize_bounded_vec::<_, _, MAX_WORKSPACES>")]
     workspaces: Vec<RawWorkspace>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_bounded_vec::<_, _, MAX_RULES>"
+    )]
     rules: Vec<RawRule>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_bounded_vec::<_, _, MAX_KEYBINDINGS>"
+    )]
     keybindings: Vec<RawKeybinding>,
 }
 
@@ -72,7 +181,7 @@ struct RawGeneral {
     resize_step: f32,
     #[serde(default)]
     hide_method: RawHideMethod,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_opt_string")]
     focused_border_color: Option<String>,
     #[serde(default = "default_true")]
     show_tray_icon: bool,
@@ -120,6 +229,7 @@ enum RawHideMethod {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawWorkspace {
+    #[serde(deserialize_with = "deserialize_bounded_string")]
     name: String,
 }
 
@@ -129,18 +239,18 @@ struct RawRule {
     #[serde(rename = "match")]
     matcher: RawRuleMatch,
     action: RawRuleAction,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_opt_string")]
     workspace: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRuleMatch {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_opt_string")]
     process: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_opt_string")]
     class: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_opt_string")]
     title: Option<String>,
 }
 
@@ -155,9 +265,10 @@ enum RawRuleAction {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawKeybinding {
+    #[serde(deserialize_with = "deserialize_bounded_string")]
     keys: String,
     command: RawCommandName,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_opt_string")]
     arg: Option<String>,
 }
 
@@ -218,10 +329,46 @@ impl TesseraConfig {
     /// Loads and strictly validates a YAML config from disk with a 64 KiB read cap.
     /// Reads via a bounded handle to prevent TOCTOU races and unbounded reads on special files.
     pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
-        let file = fs::File::open(path).map_err(|source| ConfigError::Io {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            ))]
+            const O_NONBLOCK: i32 = 0x0004;
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            )))]
+            const O_NONBLOCK: i32 = 0o4000;
+            opts.custom_flags(O_NONBLOCK);
+        }
+        let file = opts.open(path).map_err(|source| ConfigError::Io {
             path: path.display().to_string(),
             source,
         })?;
+        let meta = file.metadata().map_err(|source| ConfigError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(ConfigError::Io {
+                path: path.display().to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "config path is not a regular file",
+                ),
+            });
+        }
         let mut raw = Vec::new();
         file.take((MAX_CONFIG_BYTES as u64) + 1)
             .read_to_end(&mut raw)
@@ -887,5 +1034,26 @@ rules:
         let invalid =
             "version: 1\ngeneral:\n  focused_border_color: \"orange\"\nworkspaces:\n  - name: \"1\"\n";
         assert!(TesseraConfig::parse_yaml(invalid).is_err());
+    }
+
+    #[test]
+    fn rejects_yaml_alias_amplification_and_oversized_strings() {
+        // Hundreds of alias references well under 64 KiB must abort during deserialization.
+        let mut alias_yaml = String::from(
+            "version: 1\nworkspaces:\n  - name: \"1\"\nrules:\n  - &r\n    match: { process: \"a.exe\" }\n    action: float\n",
+        );
+        for _ in 0..300 {
+            alias_yaml.push_str("  - *r\n");
+        }
+        assert!(alias_yaml.len() < MAX_CONFIG_BYTES);
+        assert!(TesseraConfig::parse_yaml(&alias_yaml).is_err());
+
+        // Oversized string value (> MAX_STRING_BYTES) must abort during deserialization.
+        let long = "a".repeat(MAX_STRING_BYTES + 10);
+        let long_yaml = format!(
+            "version: 1\nworkspaces:\n  - name: \"1\"\nrules:\n  - match: {{ process: \"{long}\" }}\n    action: float\n"
+        );
+        assert!(long_yaml.len() < MAX_CONFIG_BYTES);
+        assert!(TesseraConfig::parse_yaml(&long_yaml).is_err());
     }
 }

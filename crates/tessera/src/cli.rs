@@ -1,3 +1,4 @@
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 /// Parsed CLI command for the `tessera` executable.
@@ -20,29 +21,61 @@ pub(crate) enum AutostartSubcommand {
     Status,
 }
 
-/// Parses command-line arguments (excluding `argv[0]`).
+/// Parses command-line arguments (excluding `argv[0]`) without panicking on non-UTF-8 paths.
 pub(crate) fn parse_args<I, S>(args: I) -> Result<CliAction, String>
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+    S: AsRef<OsStr>,
 {
-    let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    let items: Vec<OsString> = args
+        .into_iter()
+        .map(|s| s.as_ref().to_os_string())
+        .collect();
     if items.is_empty() {
         return Ok(CliAction::Run { config_path: None });
     }
 
-    match items[0].as_str() {
-        "-h" | "--help" | "help" => Ok(CliAction::Help),
-        "-V" | "--version" | "version" => Ok(CliAction::Version),
+    let first = items[0].to_str().ok_or_else(|| {
+        format!(
+            "unknown command or flag `{}` (run `tessera --help` for usage)",
+            items[0].to_string_lossy()
+        )
+    })?;
+
+    match first {
+        "-h" | "--help" | "help" => {
+            if items.len() > 1 {
+                return Err(format!(
+                    "unexpected argument `{}`",
+                    items[1].to_string_lossy()
+                ));
+            }
+            Ok(CliAction::Help)
+        }
+        "-V" | "--version" | "version" => {
+            if items.len() > 1 {
+                return Err(format!(
+                    "unexpected argument `{}`",
+                    items[1].to_string_lossy()
+                ));
+            }
+            Ok(CliAction::Version)
+        }
         "print-default-config" => {
             if items.len() > 1 {
-                return Err(format!("unexpected argument `{}`", items[1]));
+                return Err(format!(
+                    "unexpected argument `{}`",
+                    items[1].to_string_lossy()
+                ));
             }
             Ok(CliAction::PrintDefaultConfig)
         }
         "restore" => {
             if items.len() > 1 {
-                return Err(format!("unexpected argument `{}`", items[1]));
+                return Err(format!(
+                    "unexpected argument `{}`",
+                    items[1].to_string_lossy()
+                ));
             }
             Ok(CliAction::Restore)
         }
@@ -58,13 +91,14 @@ where
             if items.len() != 2 {
                 return Err("usage: tessera autostart <enable|disable|status>".into());
             }
-            let sub = match items[1].as_str() {
-                "enable" => AutostartSubcommand::Enable,
-                "disable" => AutostartSubcommand::Disable,
-                "status" => AutostartSubcommand::Status,
-                other => {
+            let sub = match items[1].to_str() {
+                Some("enable") => AutostartSubcommand::Enable,
+                Some("disable") => AutostartSubcommand::Disable,
+                Some("status") => AutostartSubcommand::Status,
+                _ => {
                     return Err(format!(
-                        "unknown autostart subcommand `{other}` (expected enable, disable, or status)"
+                        "unknown autostart subcommand `{}` (expected enable, disable, or status)",
+                        items[1].to_string_lossy()
                     ));
                 }
             };
@@ -80,16 +114,16 @@ where
     }
 }
 
-fn parse_optional_config_flag(slice: &[String]) -> Result<Option<PathBuf>, String> {
+fn parse_optional_config_flag(slice: &[OsString]) -> Result<Option<PathBuf>, String> {
     if slice.is_empty() {
         return Ok(None);
     }
     if slice.len() == 2 && (slice[0] == "--config" || slice[0] == "-c") {
-        let trimmed = slice[1].trim();
-        if trimmed.is_empty() {
+        let p = PathBuf::from(&slice[1]);
+        if p.as_os_str().is_empty() || slice[1].to_str().is_some_and(|s| s.trim().is_empty()) {
             return Err("config path cannot be empty".into());
         }
-        return Ok(Some(PathBuf::from(trimmed)));
+        return Ok(Some(p));
     }
     Err("expected `--config <path>`".into())
 }

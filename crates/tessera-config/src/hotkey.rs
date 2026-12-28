@@ -69,8 +69,8 @@ pub fn parse_hotkey(raw: &str) -> Result<HotkeySpec, HotkeyParseError> {
     let mut modifiers = Modifiers::default();
     let mut main_key: Option<VirtualKey> = None;
 
-    // Split on '+' while preserving literal '+' if written as "plus" or trailing "++".
-    let tokens: Vec<String> = split_hotkey_tokens(trimmed);
+    // Split on '+' while preserving literal '+' if written as "plus" or exact trailing "mod++".
+    let tokens: Vec<String> = split_hotkey_tokens(trimmed, raw)?;
     for token in tokens {
         let lower = token.to_ascii_lowercase();
         match lower.as_str() {
@@ -101,31 +101,32 @@ pub fn parse_hotkey(raw: &str) -> Result<HotkeySpec, HotkeyParseError> {
     Ok(HotkeySpec { modifiers, key })
 }
 
-fn split_hotkey_tokens(raw: &str) -> Vec<String> {
+fn split_hotkey_tokens(trimmed: &str, raw: &str) -> Result<Vec<String>, HotkeyParseError> {
     let mut out = Vec::new();
-    let mut current = String::new();
-    let chars: Vec<char> = raw.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '+' {
-            let trimmed = current.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_owned());
-                current.clear();
-            } else if i + 1 == chars.len() {
-                // Supports e.g. "alt++" as Alt + Plus.
+    let mut chars = trimmed.char_indices().peekable();
+    let mut start = 0;
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '+' {
+            let seg = trimmed[start..idx].trim();
+            if !seg.is_empty() {
+                out.push(seg.to_owned());
+            } else if chars.peek().is_none() && !out.is_empty() {
+                // Supports exactly trailing "mod++" as Mod + Plus.
                 out.push("+".to_owned());
+            } else {
+                return Err(HotkeyParseError::UnknownToken {
+                    raw: raw.to_owned(),
+                    token: "+".to_owned(),
+                });
             }
-        } else {
-            current.push(chars[i]);
+            start = idx + 1;
         }
-        i += 1;
     }
-    let trimmed = current.trim();
-    if !trimmed.is_empty() {
-        out.push(trimmed.to_owned());
+    let tail = trimmed[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_owned());
     }
-    out
+    Ok(out)
 }
 
 fn parse_key_code(key: &str) -> Option<VirtualKey> {

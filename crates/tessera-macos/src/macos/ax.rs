@@ -8,13 +8,13 @@ use tessera_core::{MonitorId, MonitorInfo, Rect, WindowId, WindowInfo, WindowPla
 
 use crate::macos::cf::{
     cf_dict_single, cf_string, cf_to_bool, cf_to_i32, cf_to_i64, cf_to_string, kCFBooleanFalse,
-    kCFBooleanTrue, CFArrayGetCount, CFArrayGetValueAtIndex, CFDictionaryGetValue, CFTypeRef,
-    CGPoint, CGSize, CfOwned,
+    kCFBooleanTrue, CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex,
+    CFDictionaryGetValue, CFGetTypeID, CFTypeRef, CGPoint, CGSize, CfOwned,
 };
 
 const K_AX_VALUE_CG_POINT_TYPE: i32 = 1;
 const K_AX_VALUE_CG_SIZE_TYPE: i32 = 2;
-const K_CG_WINDOW_LIST_ON_SCREEN_EXCLUDE_DESKTOP: u32 = (1 << 0) | (1 << 4);
+const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP: u32 = 1 << 4;
 
 pub(crate) type AxObserverCallback = unsafe extern "C" fn(
     observer: CFTypeRef,
@@ -176,6 +176,18 @@ pub(crate) fn set_minimized(element: CFTypeRef, minimized: bool) {
 }
 
 pub(crate) fn raise_and_focus(element: CFTypeRef) {
+    let mut pid: i32 = 0;
+    // SAFETY: Activates the owning application first so keyboard focus follows `AXRaise`.
+    if unsafe { AXUIElementGetPid(element, &mut pid) } == 0 && pid > 0 {
+        if let (Some(app), Some(front_key)) = (
+            unsafe { CfOwned::from_raw(AXUIElementCreateApplication(pid)) },
+            cf_string("AXFrontmost"),
+        ) {
+            let _ = unsafe {
+                AXUIElementSetAttributeValue(app.as_ptr(), front_key.as_ptr(), kCFBooleanTrue)
+            };
+        }
+    }
     if let Some(action) = cf_string("AXRaise") {
         // SAFETY: Standard Accessibility raise action.
         let _ = unsafe { AXUIElementPerformAction(element, action.as_ptr()) };
@@ -200,10 +212,10 @@ pub(crate) fn close_window(element: CFTypeRef) {
 pub(crate) fn discover_gui_apps() -> HashMap<i32, String> {
     let mut apps = HashMap::new();
     let self_pid = std::process::id() as i32;
-    // SAFETY: Standard public CoreGraphics window list query.
+    // SAFETY: Standard public CoreGraphics window list query including minimized/other-Space apps.
     let Some(list) = (unsafe {
         CfOwned::from_raw(CGWindowListCopyWindowInfo(
-            K_CG_WINDOW_LIST_ON_SCREEN_EXCLUDE_DESKTOP,
+            K_CG_WINDOW_LIST_EXCLUDE_DESKTOP,
             0,
         ))
     }) else {
@@ -283,8 +295,11 @@ pub(crate) fn windows_for_pid(pid: i32) -> Vec<CfOwned> {
     let Some(arr) = copy_attr(app.as_ptr(), "AXWindows") else {
         return out;
     };
-    // SAFETY: `arr` is a valid CFArray; retain each borrowed element before wrapping in `CfOwned`.
+    // SAFETY: Validates runtime CFArray type before calling `CFArrayGetCount`.
     unsafe {
+        if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() {
+            return out;
+        }
         let count = CFArrayGetCount(arr.as_ptr());
         for i in 0..count {
             let item = CFArrayGetValueAtIndex(arr.as_ptr(), i);

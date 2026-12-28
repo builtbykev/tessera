@@ -1,9 +1,9 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,9 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM,
     LRESULT, POINT, WPARAM,
 };
-use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::Win32::System::Console::{
+    SetConsoleCtrlHandler, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -29,17 +31,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindowTextW, KillTimer, LoadIconW,
     LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
-    MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    OBJID_WINDOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_NULL, WM_QUERYENDSESSION,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, HICON,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MB_ICONINFORMATION, MB_OK, MF_CHECKED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, SPI_SETWORKAREA, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_COMMAND, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_NULL, WM_POWERBROADCAST,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
 };
 
-use crate::journal::RecoveryJournal;
+use crate::journal::{HiddenWindowEntry, RecoveryJournal};
 use crate::win32::{autostart, dpi, monitors, window};
 use crate::{AutostartStatus, PlatformError};
 
@@ -62,38 +65,45 @@ const MENU_QUIT: usize = 1006;
 /// Suppression window preventing async `ShowWindowAsync(SW_HIDE)` feedback/bounce races.
 const SELF_HIDE_SUPPRESSION: Duration = Duration::from_millis(250);
 
-/// Global emergency list of currently hidden `HWND`s accessible from the panic hook.
-static LIVE_HIDDEN_HWNDS: OnceLock<Mutex<Vec<WindowId>>> = OnceLock::new();
 /// Global control window handle so `WinEventHook` callbacks & Ctrl+C handler can post messages safely.
 static CONTROL_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Global emergency list of currently hidden windows (with PID + creation time) for panic recovery.
+static LIVE_HIDDEN_ENTRIES: OnceLock<Mutex<Vec<HiddenWindowEntry>>> = OnceLock::new();
+static OWNS_INSTANCE: AtomicBool = AtomicBool::new(false);
+static JOURNAL_PATH: OnceLock<PathBuf> = OnceLock::new();
 /// Dynamic `TaskbarCreated` message ID (sent when `explorer.exe` restarts).
 static TASKBAR_CREATED_MSG: OnceLock<u32> = OnceLock::new();
 
-fn live_hidden_store() -> &'static Mutex<Vec<WindowId>> {
-    LIVE_HIDDEN_HWNDS.get_or_init(|| Mutex::new(Vec::new()))
+fn live_hidden_store() -> &'static Mutex<Vec<HiddenWindowEntry>> {
+    LIVE_HIDDEN_ENTRIES.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn update_live_hidden(ids: &[WindowId]) {
+fn update_live_hidden(entries: &[HiddenWindowEntry]) {
     if let Ok(mut guard) = live_hidden_store().lock() {
         guard.clear();
-        guard.extend_from_slice(ids);
+        guard.extend_from_slice(entries);
     }
 }
 
-/// Called from the global panic hook before aborting.
+/// Called from the global panic hook (or re-entrant `WM_ENDSESSION`) before aborting.
+/// Only runs if this process actually owns the single-instance mutex so a crashing second
+/// instance can never unhide windows or delete `state.json` owned by the live instance.
 pub(crate) fn emergency_restore_all(journal_path: &Path) {
-    let mut ids: Vec<WindowId> = Vec::new();
-    if let Ok(guard) = live_hidden_store().lock() {
-        ids.extend_from_slice(&guard);
+    if !OWNS_INSTANCE.load(Ordering::Acquire) {
+        return;
+    }
+    // Restore already-captured live entries FIRST (before any disk I/O allocation) and use
+    // `try_lock()` so panicking while holding the mutex never deadlocks.
+    if let Ok(guard) = live_hidden_store().try_lock() {
+        if !guard.is_empty() {
+            let _ = window::restore_windows_emergency(&guard);
+        }
     }
     let journal = RecoveryJournal::new(journal_path.to_path_buf());
-    if let Ok(disk_ids) = journal.load_hidden() {
-        ids.extend(disk_ids);
-    }
-    ids.sort_unstable();
-    ids.dedup();
-    if !ids.is_empty() {
-        let _ = window::restore_windows_emergency(&ids);
+    if let Ok(disk_entries) = journal.load_hidden() {
+        if !disk_entries.is_empty() {
+            let _ = window::restore_windows_emergency(&disk_entries);
+        }
     }
     let _ = journal.clear();
 }
@@ -195,6 +205,7 @@ fn show_info_dialog(title: &str, body: &str) {
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
+        OWNS_INSTANCE.store(false, Ordering::Release);
         if !self.0.is_invalid() {
             // SAFETY: `self.0` is a valid mutex handle owned exclusively by this guard.
             let _ = unsafe { CloseHandle(self.0) };
@@ -278,6 +289,7 @@ impl Drop for HotkeyRegistry {
 
 struct TrayIconGuard {
     hwnd: HWND,
+    enabled: bool,
     active: bool,
 }
 
@@ -285,6 +297,7 @@ impl TrayIconGuard {
     fn new(hwnd: HWND, enabled: bool) -> Self {
         let mut guard = Self {
             hwnd,
+            enabled,
             active: false,
         };
         if enabled {
@@ -305,6 +318,7 @@ impl TrayIconGuard {
     }
 
     fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
         if enabled {
             self.add();
         } else {
@@ -313,7 +327,7 @@ impl TrayIconGuard {
     }
 
     fn readd(&mut self) {
-        if self.active {
+        if self.enabled {
             self.active = false;
             self.add();
         }
@@ -399,6 +413,9 @@ struct RuntimeState {
     /// non-resizable splash frame to a normal tiled window.
     settling_windows: HashMap<WindowId, (Instant, u8)>,
     settle_timer_active: bool,
+    /// Tracks window currently being moved/resized by the user so `handle_settle_tick`
+    /// never snaps it back mid-drag.
+    dragging_window: Option<WindowId>,
     /// Tracks the window currently displaying Tessera's native DWM focus border so we reset
     /// the previous window cleanly on focus changes, pause, reload, or exit.
     last_bordered: Option<(WindowId, [u8; 3])>,
@@ -449,6 +466,9 @@ impl RuntimeState {
         let mut cmds: Vec<PlatformCommand> = Vec::new();
 
         for id in ids {
+            if self.dragging_window == Some(id) {
+                continue;
+            }
             let Some((deadline, checks)) = self.settling_windows.get_mut(&id) else {
                 continue;
             };
@@ -532,8 +552,9 @@ impl RuntimeState {
         }
 
         let hidden = self.engine.hidden_windows();
-        update_live_hidden(&hidden);
-        if let Err(err) = self.journal.sync_hidden(&hidden) {
+        let hidden_entries = window::snapshot_hidden_entries(&hidden);
+        update_live_hidden(&hidden_entries);
+        if let Err(err) = self.journal.sync_hidden(&hidden_entries) {
             eprintln!("[tessera] warning: failed to update recovery journal: {err}");
         }
         self.sync_focus_border();
@@ -639,7 +660,8 @@ impl RuntimeState {
         let dir = self
             .config_path
             .parent()
-            .map_or(self.app_dir.as_path(), |p| p);
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(self.app_dir.as_path());
         autostart::open_folder_in_explorer(hwnd, dir);
     }
 
@@ -687,7 +709,7 @@ impl RuntimeState {
                 let cmds = self.engine.remove_window(id);
                 self.dispatch_platform_commands(cmds);
             }
-            EVENT_OBJECT_HIDE | EVENT_SYSTEM_MINIMIZESTART => {
+            EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED | EVENT_SYSTEM_MINIMIZESTART => {
                 if self.is_self_hide_suppressed(id) {
                     return;
                 }
@@ -698,7 +720,7 @@ impl RuntimeState {
             }
             EVENT_SYSTEM_FOREGROUND => {
                 // Ignore transient foreground bounce-back from a window currently being hidden.
-                if self.is_self_hide_suppressed(id) {
+                if self.is_self_hide_suppressed(id) || self.engine.is_window_hidden(id) {
                     return;
                 }
                 // Catch UWP/WinUI apps (e.g., Microsoft Store, Settings) that were still cloaked
@@ -733,9 +755,20 @@ impl RuntimeState {
                 let cmds = self.engine.on_window_focused(id);
                 self.dispatch_platform_commands(cmds);
             }
-            EVENT_SYSTEM_MOVESIZEEND => {
+            EVENT_SYSTEM_MOVESIZESTART => {
+                self.dragging_window = Some(id);
                 self.settling_windows.remove(&id);
                 self.stop_settle_timer_if_idle();
+            }
+            EVENT_SYSTEM_MOVESIZEEND => {
+                if self.dragging_window == Some(id) {
+                    self.dragging_window = None;
+                }
+                self.settling_windows.remove(&id);
+                self.stop_settle_timer_if_idle();
+                if window::is_iconic_or_zoomed(hwnd) {
+                    return;
+                }
                 let target_mon = window::monitor_of_window(hwnd);
                 let visible_rect = window::get_window_visible_rect(hwnd);
                 let mut pt = POINT::default();
@@ -761,16 +794,63 @@ impl RuntimeState {
 
 thread_local! {
     static RUNTIME: RefCell<Option<RuntimeState>> = const { RefCell::new(None) };
+    static DEFERRED_MSGS: RefCell<VecDeque<(u32, WPARAM, LPARAM)>> = const { RefCell::new(VecDeque::new()) };
 }
 
-fn with_runtime(f: impl FnOnce(&mut RuntimeState)) {
-    RUNTIME.with(|cell| {
+fn flush_deferred_messages(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    loop {
+        let next = DEFERRED_MSGS.with(|q| q.borrow_mut().pop_front());
+        let Some((msg, wparam, lparam)) = next else {
+            break;
+        };
+        // SAFETY: Re-queues deferred re-entrant messages onto our control window.
+        let _ = unsafe { PostMessageW(hwnd, msg, wparam, lparam) };
+    }
+}
+
+const MAX_DEFERRED_MSGS: usize = 256;
+
+fn with_runtime_or_defer(
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    f: impl FnOnce(&mut RuntimeState),
+) {
+    let ran = RUNTIME.with(|cell| {
         if let Ok(mut borrowed) = cell.try_borrow_mut() {
             if let Some(rt) = borrowed.as_mut() {
                 f(rt);
             }
+            true
+        } else {
+            false
         }
     });
+    if ran {
+        let raw = CONTROL_HWND.load(Ordering::Acquire);
+        if raw != 0 {
+            flush_deferred_messages(HWND(raw as *mut c_void));
+        }
+    } else if msg == WM_ENDSESSION && wparam.0 != 0 {
+        if let Some(jp) = JOURNAL_PATH.get() {
+            emergency_restore_all(jp);
+        }
+    } else {
+        let requeue_msg = if msg == WM_DESTROY {
+            WM_APP_CTRL_QUIT
+        } else {
+            msg
+        };
+        DEFERRED_MSGS.with(|q| {
+            let mut queue = q.borrow_mut();
+            if queue.len() < MAX_DEFERRED_MSGS {
+                queue.push_back((requeue_msg, wparam, lparam));
+            }
+        });
+    }
 }
 
 /// Starts the 100% event-driven Windows tiling manager loop.
@@ -783,6 +863,8 @@ pub(crate) fn run(
     // Enforce single instance (and seamlessly hand off if a newer version replaced an older one)
     // BEFORE touching state.json, autostart binary, or any windows.
     let _instance_guard = SingleInstanceGuard::acquire_or_replace()?;
+    OWNS_INSTANCE.store(true, Ordering::Release);
+    let _ = JOURNAL_PATH.set(journal_path.to_path_buf());
 
     // If Autostart is active and user launched a freshly downloaded binary (e.g., from Downloads),
     // automatically refresh `~/.tessera/tessera.exe` so the next login runs this version.
@@ -812,7 +894,7 @@ pub(crate) fn run(
     let _ = TASKBAR_CREATED_MSG.set(tb_msg);
 
     // SAFETY: Installs Ctrl+C / console close handler for graceful window restoration.
-    let _ = unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), true) };
+    let _ctrl_guard = ConsoleCtrlGuard::install();
 
     let self_elevated = window::is_self_elevated();
     let initial_monitors = monitors::enumerate_monitors();
@@ -825,7 +907,7 @@ pub(crate) fn run(
 
     // Register out-of-context WinEvent hooks (zero DLL injection, zero polling).
     let _hook_object = install_win_event_hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE)?;
-    let _hook_uncloak = install_win_event_hook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED)?;
+    let _hook_cloak = install_win_event_hook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED)?;
     let _hook_system = install_win_event_hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND)?;
 
     let existing_windows = window::enumerate_manageable_windows(self_elevated);
@@ -846,6 +928,7 @@ pub(crate) fn run(
         suppressed_hides: HashMap::new(),
         settling_windows: HashMap::new(),
         settle_timer_active: false,
+        dragging_window: None,
         last_bordered: None,
     };
     state.dispatch_platform_commands(initial_cmds);
@@ -920,8 +1003,10 @@ unsafe extern "system" fn win_event_proc(
         EVENT_OBJECT_DESTROY
             | EVENT_OBJECT_SHOW
             | EVENT_OBJECT_HIDE
+            | EVENT_OBJECT_CLOAKED
             | EVENT_OBJECT_UNCLOAKED
             | EVENT_SYSTEM_FOREGROUND
+            | EVENT_SYSTEM_MOVESIZESTART
             | EVENT_SYSTEM_MOVESIZEEND
             | EVENT_SYSTEM_MINIMIZESTART
             | EVENT_SYSTEM_MINIMIZEEND
@@ -963,7 +1048,36 @@ unsafe extern "system" fn win_event_proc(
     };
 }
 
-unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
+struct ConsoleCtrlGuard(bool);
+
+impl ConsoleCtrlGuard {
+    fn install() -> Self {
+        // SAFETY: Registers `console_ctrl_handler` for graceful shutdown/close restoration.
+        Self(unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), true).is_ok() })
+    }
+}
+
+impl Drop for ConsoleCtrlGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Deregisters the exact handler installed above.
+            let _ = unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), false) };
+        }
+    }
+}
+
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
+    // For close/logoff/shutdown events Windows may terminate immediately upon return,
+    // so restore synchronously instead of relying on an async message post.
+    if matches!(
+        ctrl_type,
+        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+    ) {
+        if let Some(jp) = JOURNAL_PATH.get() {
+            emergency_restore_all(jp);
+        }
+        return BOOL(1);
+    }
     let ctrl = CONTROL_HWND.load(Ordering::Acquire);
     if ctrl != 0 {
         // SAFETY: Posts clean quit notification to the UI thread so all windows are restored.
@@ -1027,7 +1141,7 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     if let Some(&tb_msg) = TASKBAR_CREATED_MSG.get() {
         if tb_msg != 0 && msg == tb_msg {
-            with_runtime(|rt| rt.tray.readd());
+            with_runtime_or_defer(msg, wparam, lparam, |rt| rt.tray.readd());
             return LRESULT(0);
         }
     }
@@ -1035,7 +1149,7 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_HOTKEY => {
             let id = wparam.0 as i32;
-            with_runtime(|rt| {
+            with_runtime_or_defer(msg, wparam, lparam, |rt| {
                 if let Some(cmd) = rt.hotkeys.command_for(id) {
                     rt.handle_command(cmd);
                 }
@@ -1045,7 +1159,7 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_WINEVENT => {
             let event = wparam.0 as u32;
             let target = HWND(lparam.0 as *mut c_void);
-            with_runtime(|rt| rt.handle_win_event(event, target));
+            with_runtime_or_defer(msg, wparam, lparam, |rt| rt.handle_win_event(event, target));
             LRESULT(0)
         }
         WM_APP_TRAY => {
@@ -1056,7 +1170,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_COMMAND => {
             let menu_id = wparam.0 & 0xFFFF;
-            with_runtime(|rt| match menu_id {
+            with_runtime_or_defer(msg, wparam, lparam, |rt| match menu_id {
                 MENU_OPEN_FOLDER => rt.open_config_folder(hwnd),
                 MENU_RELOAD => rt.reload_config(),
                 MENU_RESET_CONFIG => rt.reset_config_to_default(),
@@ -1070,27 +1184,46 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_SETTLE_ID {
-                with_runtime(RuntimeState::handle_settle_tick);
+                with_runtime_or_defer(msg, wparam, lparam, RuntimeState::handle_settle_tick);
             }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
-            with_runtime(RuntimeState::handle_display_change);
+            with_runtime_or_defer(msg, wparam, lparam, RuntimeState::handle_display_change);
             LRESULT(0)
         }
-        WM_QUERYENDSESSION => {
-            with_runtime(RuntimeState::restore_all_windows);
-            LRESULT(1)
+        WM_SETTINGCHANGE if wparam.0 == SPI_SETWORKAREA.0 as usize => {
+            with_runtime_or_defer(msg, wparam, lparam, RuntimeState::handle_display_change);
+            LRESULT(0)
         }
+        WM_POWERBROADCAST
+            if matches!(
+                wparam.0 as u32,
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND
+            ) =>
+        {
+            with_runtime_or_defer(msg, wparam, lparam, RuntimeState::handle_display_change);
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
             // `wParam == 0` means Windows cancelled shutdown/logoff; keep running cleanly.
+            // When `wParam != 0`, Windows may terminate right after return, so restore synchronously.
             if wparam.0 != 0 {
-                with_runtime(RuntimeState::restore_and_quit);
+                with_runtime_or_defer(msg, wparam, lparam, |rt| {
+                    rt.clear_focus_border();
+                    let hidden = rt.engine.hidden_windows();
+                    let entries = window::snapshot_hidden_entries(&hidden);
+                    let _ = window::restore_windows_emergency(&entries);
+                    let _ = rt.journal.clear();
+                    // SAFETY: Ends the message loop immediately on shutdown.
+                    unsafe { PostQuitMessage(0) };
+                });
             }
             LRESULT(0)
         }
         WM_APP_CTRL_QUIT | WM_DESTROY => {
-            with_runtime(RuntimeState::restore_and_quit);
+            with_runtime_or_defer(msg, wparam, lparam, RuntimeState::restore_and_quit);
             LRESULT(0)
         }
         // SAFETY: Delegates unhandled messages to standard Win32 `DefWindowProcW`.

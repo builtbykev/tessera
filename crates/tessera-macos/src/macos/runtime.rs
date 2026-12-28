@@ -7,7 +7,9 @@ use std::ffi::c_void;
 use std::fs::{self, File};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use tessera_config::TesseraConfig;
 use tessera_core::{Command, PlatformCommand, TesseraEngine, WindowId};
@@ -28,11 +30,84 @@ const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 const LOCK_EX: i32 = 2;
 const LOCK_NB: i32 = 4;
+const F_GETFL: i32 = 3;
+const F_SETFL: i32 = 4;
+const F_SETFD: i32 = 2;
+const FD_CLOEXEC: i32 = 1;
+const O_NONBLOCK: i32 = 0x0004;
+const O_NOFOLLOW: i32 = 0x0100;
+const ESRCH: i32 = 3;
+const K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG: u32 = 1 << 0;
+const K_CF_FILE_DESCRIPTOR_READ_CALL_BACK: usize = 1 << 0;
+const APPLY_ECHO_SUPPRESSION: Duration = Duration::from_millis(250);
+const APP_DISCOVERY_INTERVAL_SECS: f64 = 2.0;
+
+type CFFileDescriptorCallBack =
+    unsafe extern "C" fn(f: CFTypeRef, call_back_types: usize, info: *mut c_void);
+type CFRunLoopTimerCallBack = unsafe extern "C" fn(timer: CFTypeRef, info: *mut c_void);
+
+#[repr(C)]
+struct CFFileDescriptorContext {
+    version: isize,
+    info: *mut c_void,
+    retain: Option<extern "C" fn(*const c_void) -> *const c_void>,
+    release: Option<extern "C" fn(*const c_void)>,
+    copy_description: Option<extern "C" fn(*const c_void) -> CFTypeRef>,
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFAbsoluteTimeGetCurrent() -> f64;
+    fn CFFileDescriptorCreate(
+        allocator: CFTypeRef,
+        fd: i32,
+        close_on_invalidate: bool,
+        callout: CFFileDescriptorCallBack,
+        context: *const CFFileDescriptorContext,
+    ) -> CFTypeRef;
+    fn CFFileDescriptorEnableCallBacks(f: CFTypeRef, call_back_types: usize);
+    fn CFFileDescriptorCreateRunLoopSource(
+        allocator: CFTypeRef,
+        f: CFTypeRef,
+        order: isize,
+    ) -> CFTypeRef;
+    fn CFFileDescriptorInvalidate(f: CFTypeRef);
+    fn CFRunLoopTimerCreate(
+        allocator: CFTypeRef,
+        fire_date: f64,
+        interval: f64,
+        flags: usize,
+        order: isize,
+        callout: CFRunLoopTimerCallBack,
+        context: *mut c_void,
+    ) -> CFTypeRef;
+    fn CFRunLoopAddTimer(rl: CFTypeRef, timer: CFTypeRef, mode: CFTypeRef);
+    fn CFRunLoopRemoveTimer(rl: CFTypeRef, timer: CFTypeRef, mode: CFTypeRef);
+    fn CFRunLoopTimerInvalidate(timer: CFTypeRef);
+}
+
+const K_CG_EVENT_SOURCE_STATE_COMBINED: i32 = 0;
+const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
+}
 
 extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn pipe(fds: *mut i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
+    fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+    fn close(fd: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
 }
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SIGNAL_PIPE_RD: AtomicI32 = AtomicI32::new(-1);
+static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
 
 /// Retained `AXUIElement` wrapper for emergency restore on panic (guaranteed non-dangling).
 struct SendCf(CfOwned);
@@ -48,7 +123,7 @@ fn live_hidden_store() -> &'static Mutex<Vec<SendCf>> {
 }
 
 pub(crate) fn emergency_restore_all() {
-    if let Ok(guard) = live_hidden_store().lock() {
+    if let Ok(guard) = live_hidden_store().try_lock() {
         for item in guard.iter() {
             ax::set_minimized(item.0.as_ptr(), false);
         }
@@ -57,30 +132,48 @@ pub(crate) fn emergency_restore_all() {
 
 struct LockGuard {
     _file: File,
-    path: PathBuf,
 }
 
 impl LockGuard {
-    fn acquire(config_path: &Path) -> Result<Self, MacError> {
-        let dir = config_path.parent().unwrap_or(Path::new("."));
-        let _ = fs::create_dir_all(dir);
-        let path = dir.join("tessera-macos.lock");
-        let file = File::create(&path).map_err(|e| MacError::Platform {
-            operation: "create_lockfile",
+    fn acquire() -> Result<Self, MacError> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| MacError::Platform {
+                operation: "HOME",
+                detail: "HOME is not set to a non-empty path".into(),
+            })?;
+        let dir = PathBuf::from(home).join(".tessera");
+        fs::create_dir_all(&dir).map_err(|e| MacError::Platform {
+            operation: "create_lock_dir",
             detail: e.to_string(),
         })?;
-        // SAFETY: `file` holds a valid open file descriptor.
+        let path = dir.join("tessera-macos.lock");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| MacError::Platform {
+                operation: "open_lockfile",
+                detail: e.to_string(),
+            })?;
+        // SAFETY: `file` holds a valid open file descriptor; never unlink on drop to avoid flock races.
         let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
         if rc != 0 {
-            return Err(MacError::AlreadyRunning);
+            let err = std::io::Error::last_os_error();
+            return Err(if err.kind() == std::io::ErrorKind::WouldBlock {
+                MacError::AlreadyRunning
+            } else {
+                MacError::Platform {
+                    operation: "flock",
+                    detail: err.to_string(),
+                }
+            });
         }
-        Ok(Self { _file: file, path })
-    }
-}
-
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        Ok(Self { _file: file })
     }
 }
 
@@ -108,7 +201,8 @@ struct MacRuntime {
     elements: HashMap<WindowId, CfOwned>,
     app_names: HashMap<i32, String>,
     observers: HashMap<i32, ObserverEntry>,
-    applying_layout: bool,
+    /// Per-window deadline ignoring async `AXObserver` echoes after `ApplyLayout`.
+    suppress_until: HashMap<WindowId, Instant>,
 }
 
 impl MacRuntime {
@@ -178,7 +272,27 @@ impl MacRuntime {
         );
     }
 
+    fn prune_dead_pids(&mut self) {
+        let dead: Vec<i32> = self
+            .observers
+            .keys()
+            .copied()
+            .filter(|&pid| {
+                // SAFETY: Signal 0 only checks whether the process exists.
+                unsafe {
+                    kill(pid, 0) != 0
+                        && std::io::Error::last_os_error().raw_os_error() == Some(ESRCH)
+                }
+            })
+            .collect();
+        for pid in dead {
+            self.observers.remove(&pid);
+            self.app_names.remove(&pid);
+        }
+    }
+
     fn sync_existing_windows(&mut self) {
+        self.prune_dead_pids();
         let monitors = display::enumerate_monitors();
         let apps = ax::discover_gui_apps();
         let mut cmds = Vec::new();
@@ -203,9 +317,11 @@ impl MacRuntime {
         for cmd in cmds {
             match cmd {
                 PlatformCommand::ApplyLayout(placements) => {
-                    self.applying_layout = true;
+                    let deadline = Instant::now() + APPLY_ECHO_SUPPRESSION;
+                    for p in &placements {
+                        self.suppress_until.insert(p.id, deadline);
+                    }
                     ax::apply_layout(&placements, &self.elements);
-                    self.applying_layout = false;
                 }
                 PlatformCommand::ShowWindow(id) => {
                     if let Some(el) = self.elements.get(&id) {
@@ -233,16 +349,17 @@ impl MacRuntime {
     }
 
     fn update_emergency_store(&self) {
-        if let Ok(mut guard) = live_hidden_store().lock() {
-            guard.clear();
-            for id in self.engine.hidden_windows() {
-                if let Some(el) = self.elements.get(&id) {
-                    // SAFETY: `el.as_ptr()` is a valid owned AXUIElement reference.
-                    if let Some(retained) = unsafe { CfOwned::retain(el.as_ptr()) } {
-                        guard.push(SendCf(retained));
-                    }
+        let mut next: Vec<SendCf> = Vec::new();
+        for id in self.engine.hidden_windows() {
+            if let Some(el) = self.elements.get(&id) {
+                // SAFETY: `el.as_ptr()` is a valid owned AXUIElement reference.
+                if let Some(retained) = unsafe { CfOwned::retain(el.as_ptr()) } {
+                    next.push(SendCf(retained));
                 }
             }
+        }
+        if let Ok(mut guard) = live_hidden_store().lock() {
+            *guard = next;
         }
     }
 
@@ -333,10 +450,22 @@ impl MacRuntime {
                 }
             }
             "AXWindowResized" | "AXWindowMoved" => {
-                if self.applying_layout {
+                // Avoid snapping windows back while the left mouse button is still held down.
+                // SAFETY: Read-only CoreGraphics mouse button state query.
+                if unsafe {
+                    CGEventSourceButtonState(
+                        K_CG_EVENT_SOURCE_STATE_COMBINED,
+                        K_CG_MOUSE_BUTTON_LEFT,
+                    )
+                } {
                     return;
                 }
                 if let Some(id) = self.id_for_element(element) {
+                    let now = Instant::now();
+                    self.suppress_until.retain(|_, &mut until| until > now);
+                    if self.suppress_until.contains_key(&id) {
+                        return;
+                    }
                     let monitors = display::enumerate_monitors();
                     if let Some(rect) = ax::get_window_rect(element) {
                         // Ignore echo events matching the layout Tessera just applied.
@@ -411,24 +540,183 @@ unsafe extern "C" fn ax_observer_callback(
     with_runtime(|rt| rt.handle_ax_event(element, &name));
 }
 
-unsafe extern "C" fn display_reconfig_cb(_display: u32, _flags: u32, _user_info: *mut c_void) {
+unsafe extern "C" fn display_reconfig_cb(_display: u32, flags: u32, _user_info: *mut c_void) {
+    if flags & K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG != 0 {
+        return;
+    }
     with_runtime(MacRuntime::handle_display_change);
 }
 
-extern "C" fn unix_signal_handler(_sig: i32) {
-    // Async-signal-safe: stop the event loop so `run()` restores all minimized windows cleanly
-    // on the main thread (never lock a Mutex inside a POSIX signal handler).
-    // SAFETY: Requests loop termination only.
+unsafe extern "C" fn signal_pipe_callback(
+    _f: CFTypeRef,
+    _call_back_types: usize,
+    _info: *mut c_void,
+) {
+    let rd = SIGNAL_PIPE_RD.load(Ordering::Relaxed);
+    if rd >= 0 {
+        let mut buf = [0u8; 16];
+        // SAFETY: Drains notification bytes from our non-blocking self-pipe.
+        while unsafe { read(rd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) } > 0 {}
+    }
+    // SAFETY: Runs on the main CFRunLoop thread (NOT inside the signal handler).
     unsafe { hotkey::QuitApplicationEventLoop() };
 }
 
+unsafe extern "C" fn discovery_timer_callback(_timer: CFTypeRef, _info: *mut c_void) {
+    with_runtime(MacRuntime::sync_existing_windows);
+}
+
+extern "C" fn unix_signal_handler(_sig: i32) {
+    // Strictly POSIX async-signal-safe: atomic flag + single-byte write to non-blocking self-pipe.
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+    let wr = SIGNAL_PIPE_WR.load(Ordering::Relaxed);
+    if wr >= 0 {
+        let byte: u8 = 1;
+        // SAFETY: `write(2)` is async-signal-safe per POSIX.
+        let _ = unsafe { write(wr, std::ptr::from_ref(&byte).cast::<c_void>(), 1) };
+    }
+}
+
+struct SignalPipeGuard {
+    fd_ref: Option<CfOwned>,
+    source: Option<CfOwned>,
+    rd: i32,
+    wr: i32,
+}
+
+impl SignalPipeGuard {
+    fn install() -> Result<Self, MacError> {
+        let mut fds = [-1i32; 2];
+        // SAFETY: Valid writable 2-element fd array.
+        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(MacError::Platform {
+                operation: "pipe",
+                detail: std::io::Error::last_os_error().to_string(),
+            });
+        }
+        let (rd, wr) = (fds[0], fds[1]);
+        for fd in [rd, wr] {
+            // SAFETY: Marks both pipe descriptors non-blocking and close-on-exec.
+            unsafe {
+                let flags = fcntl(fd, F_GETFL, 0);
+                if flags >= 0 {
+                    let _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+                }
+                let _ = fcntl(fd, F_SETFD, FD_CLOEXEC);
+            }
+        }
+        SIGNAL_PIPE_RD.store(rd, Ordering::Release);
+        SIGNAL_PIPE_WR.store(wr, Ordering::Release);
+
+        let ctx = CFFileDescriptorContext {
+            version: 0,
+            info: std::ptr::null_mut(),
+            retain: None,
+            release: None,
+            copy_description: None,
+        };
+        // SAFETY: Creates a main-run-loop `CFFileDescriptor` watching `rd` (we close manually on drop).
+        let fd_ref = unsafe {
+            CfOwned::from_raw(CFFileDescriptorCreate(
+                std::ptr::null(),
+                rd,
+                false,
+                signal_pipe_callback,
+                &ctx,
+            ))
+        };
+        let source = fd_ref.as_ref().and_then(|f| {
+            // SAFETY: Enables read callback and attaches run-loop source on main thread.
+            unsafe {
+                CFFileDescriptorEnableCallBacks(f.as_ptr(), K_CF_FILE_DESCRIPTOR_READ_CALL_BACK);
+                let src = CfOwned::from_raw(CFFileDescriptorCreateRunLoopSource(
+                    std::ptr::null(),
+                    f.as_ptr(),
+                    0,
+                ))?;
+                CFRunLoopAddSource(CFRunLoopGetCurrent(), src.as_ptr(), kCFRunLoopCommonModes);
+                Some(src)
+            }
+        });
+        Ok(Self {
+            fd_ref,
+            source,
+            rd,
+            wr,
+        })
+    }
+}
+
+impl Drop for SignalPipeGuard {
+    fn drop(&mut self) {
+        SIGNAL_PIPE_WR.store(-1, Ordering::Release);
+        SIGNAL_PIPE_RD.store(-1, Ordering::Release);
+        if let Some(src) = &self.source {
+            // SAFETY: Detaches signal pipe source from main run loop before invalidating.
+            unsafe {
+                CFRunLoopRemoveSource(CFRunLoopGetCurrent(), src.as_ptr(), kCFRunLoopCommonModes)
+            };
+        }
+        if let Some(f) = &self.fd_ref {
+            // SAFETY: Invalidates `CFFileDescriptor` before closing `rd`.
+            unsafe { CFFileDescriptorInvalidate(f.as_ptr()) };
+        }
+        for fd in [self.rd, self.wr] {
+            if fd >= 0 {
+                // SAFETY: Closes owned pipe descriptor exactly once.
+                unsafe {
+                    let _ = close(fd);
+                }
+            }
+        }
+    }
+}
+
+struct DiscoveryTimerGuard(CfOwned);
+
+impl DiscoveryTimerGuard {
+    fn install() -> Option<Self> {
+        // SAFETY: Creates a repeating CoreFoundation timer firing every 2 s on the main run loop.
+        unsafe {
+            let fire_at = CFAbsoluteTimeGetCurrent() + APP_DISCOVERY_INTERVAL_SECS;
+            let timer = CfOwned::from_raw(CFRunLoopTimerCreate(
+                std::ptr::null(),
+                fire_at,
+                APP_DISCOVERY_INTERVAL_SECS,
+                0,
+                0,
+                discovery_timer_callback,
+                std::ptr::null_mut(),
+            ))?;
+            CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer.as_ptr(), kCFRunLoopCommonModes);
+            Some(Self(timer))
+        }
+    }
+}
+
+impl Drop for DiscoveryTimerGuard {
+    fn drop(&mut self) {
+        // SAFETY: Removes and invalidates owned CoreFoundation timer on main thread.
+        unsafe {
+            CFRunLoopRemoveTimer(
+                CFRunLoopGetCurrent(),
+                self.0.as_ptr(),
+                kCFRunLoopCommonModes,
+            );
+            CFRunLoopTimerInvalidate(self.0.as_ptr());
+        }
+    }
+}
+
 pub(crate) fn run(config: TesseraConfig, config_path: &Path) -> Result<(), MacError> {
-    let _lock = LockGuard::acquire(config_path)?;
+    let _lock = LockGuard::acquire()?;
     if !ax::ensure_accessibility_trusted(true) {
         return Err(MacError::AccessibilityDenied);
     }
 
-    // SAFETY: Registers graceful SIGINT/SIGTERM restore handlers.
+    SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+    let _signal_pipe = SignalPipeGuard::install()?;
+    // SAFETY: Registers strictly async-signal-safe SIGINT/SIGTERM self-pipe handlers.
     unsafe {
         signal(SIGINT, unix_signal_handler);
         signal(SIGTERM, unix_signal_handler);
@@ -436,7 +724,7 @@ pub(crate) fn run(config: TesseraConfig, config_path: &Path) -> Result<(), MacEr
 
     let monitors = display::enumerate_monitors();
     let engine = TesseraEngine::new(monitors, &config.workspaces, config.engine);
-    let mut hotkeys = HotkeyRegistry::new(carbon_hotkey_handler);
+    let mut hotkeys = HotkeyRegistry::new(carbon_hotkey_handler)?;
     hotkeys.apply(&config.keybindings);
 
     // SAFETY: Registers live CoreGraphics display reconfiguration notifications.
@@ -452,7 +740,7 @@ pub(crate) fn run(config: TesseraConfig, config_path: &Path) -> Result<(), MacEr
         elements: HashMap::new(),
         app_names: HashMap::new(),
         observers: HashMap::new(),
-        applying_layout: false,
+        suppress_until: HashMap::new(),
     };
     rt.sync_existing_windows();
 
@@ -460,9 +748,14 @@ pub(crate) fn run(config: TesseraConfig, config_path: &Path) -> Result<(), MacEr
         *cell.borrow_mut() = Some(rt);
     });
 
-    // Blocking Carbon + CFRunLoop event loop (0.0% idle CPU).
-    // SAFETY: Executed on the main thread after installing handlers and observers.
-    unsafe { hotkey::RunApplicationEventLoop() };
+    let _discovery_timer = DiscoveryTimerGuard::install();
+
+    // Guard against signals delivered between handler registration and entering the event loop.
+    if !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        // Blocking Carbon + CFRunLoop event loop (0.0% idle CPU).
+        // SAFETY: Executed on the main thread after installing handlers and observers.
+        unsafe { hotkey::RunApplicationEventLoop() };
+    }
 
     // SAFETY: Unregisters display callback and restores all minimized windows.
     unsafe {

@@ -135,7 +135,11 @@ fn weights_to_splits(weights: &[f32]) -> Vec<f32> {
     let mut out = Vec::with_capacity(weights.len() - 1);
     for pair in weights.windows(2) {
         let sum = pair[0] + pair[1];
-        let ratio = if sum > 0.0 { pair[0] / sum } else { 0.5 };
+        let ratio = if sum.is_finite() && sum > 0.0 {
+            pair[0] / sum
+        } else {
+            0.5
+        };
         out.push(ratio.clamp(MIN_STACK_SPLIT_RATIO, MAX_STACK_SPLIT_RATIO));
     }
     out
@@ -205,8 +209,13 @@ pub(crate) fn compute_layout_with_splits(
     );
     let master_min_vec: Vec<MinSize> = master_indices.iter().map(|&i| min_for(i)).collect();
     let stack_min_vec: Vec<MinSize> = stack_indices.iter().map(|&i| min_for(i)).collect();
-    let m_sub = subtree_min_size(&master_min_vec, inner, split_top_bottom);
-    let s_sub = subtree_min_size(&stack_min_vec, inner, split_top_bottom);
+    let m_sub = master_region_min_size(
+        &master_min_vec,
+        inner,
+        split_top_bottom,
+        params.master_count,
+    );
+    let s_sub = stack_region_min_size(&stack_min_vec, inner, split_top_bottom);
     let (m_min_p, s_min_p) = if split_top_bottom {
         (m_sub.width, s_sub.width)
     } else {
@@ -266,6 +275,67 @@ fn split_ratio_or_half(splits: &[f32], idx: usize) -> f32 {
         })
 }
 
+fn add_min_gap(a: i32, b: i32, gap: i32) -> i32 {
+    if a > 0 && b > 0 {
+        a.saturating_add(b).saturating_add(gap.max(0))
+    } else {
+        a.max(b)
+    }
+}
+
+fn combine_min_pair(a: MinSize, b: MinSize, gap: i32, split_top_bottom: bool) -> MinSize {
+    if split_top_bottom {
+        MinSize {
+            width: a.width.max(b.width),
+            height: add_min_gap(a.height, b.height, gap),
+        }
+    } else {
+        MinSize {
+            width: add_min_gap(a.width, b.width, gap),
+            height: a.height.max(b.height),
+        }
+    }
+}
+
+/// Computes exact minimum size for the symmetric 2x2 grid `[W3/W6 | W4/W5]`.
+fn symmetric_grid_min_size(grid: [MinSize; 4], gap: i32, split_top_bottom: bool) -> MinSize {
+    let col_a = combine_min_pair(grid[0], grid[3], gap, split_top_bottom);
+    let col_b = combine_min_pair(grid[1], grid[2], gap, split_top_bottom);
+    combine_min_pair(col_a, col_b, gap, !split_top_bottom)
+}
+
+fn master_region_min_size(
+    master_min_vec: &[MinSize],
+    inner: i32,
+    split_top_bottom: bool,
+    master_count: usize,
+) -> MinSize {
+    if master_min_vec.len() >= 3 && master_count == 1 {
+        let tail = subtree_min_size_balanced(&master_min_vec[1..], inner, !split_top_bottom);
+        combine_min_pair(master_min_vec[0], tail, inner, split_top_bottom)
+    } else {
+        subtree_min_size(master_min_vec, inner, split_top_bottom)
+    }
+}
+
+fn stack_region_min_size(stack_min_vec: &[MinSize], inner: i32, split_top_bottom: bool) -> MinSize {
+    if stack_min_vec.len() == 5 {
+        let tail = symmetric_grid_min_size(
+            [
+                stack_min_vec[1],
+                stack_min_vec[2],
+                stack_min_vec[3],
+                stack_min_vec[4],
+            ],
+            inner,
+            split_top_bottom,
+        );
+        combine_min_pair(stack_min_vec[0], tail, inner, split_top_bottom)
+    } else {
+        subtree_min_size(stack_min_vec, inner, split_top_bottom)
+    }
+}
+
 fn layout_stack_region(
     stack_area: Rect,
     inner: i32,
@@ -276,7 +346,16 @@ fn layout_stack_region(
     if stack_min_vec.len() == 5 {
         // Special symmetric 5-window stack: W2 top/leading, below it a clean 2x2 grid:
         // [W3 / W6] on the left and [W4 / W5] on the right (W6 splits W3 horizontally!).
-        let tail_min = subtree_min_size_balanced(&stack_min_vec[1..], inner, !split_top_bottom);
+        let tail_min = symmetric_grid_min_size(
+            [
+                stack_min_vec[1],
+                stack_min_vec[2],
+                stack_min_vec[3],
+                stack_min_vec[4],
+            ],
+            inner,
+            split_top_bottom,
+        );
         let r0 = split_ratio_or_half(stack_splits, 0);
         let r1 = split_ratio_or_half(stack_splits, 1);
         let r2 = split_ratio_or_half(stack_splits, 2);
@@ -892,9 +971,11 @@ fn split_axis_constrained(
         return split_axis_weighted(start, total, count, gap, &demand_weights);
     }
 
+    let weight_sum: f32 = weights.iter().sum();
     let valid_weights = weights.len() == count
         && weights.iter().all(|w| w.is_finite() && *w > 0.0)
-        && weights.iter().sum::<f32>() > 0.0;
+        && weight_sum.is_finite()
+        && weight_sum > 0.0;
     let norm_weights: Vec<f32> = if valid_weights {
         weights.to_vec()
     } else {
@@ -973,9 +1054,11 @@ fn split_axis_weighted(
     gap: i32,
     weights: &[f32],
 ) -> Vec<(i32, i32)> {
+    let weight_sum: f32 = weights.iter().sum();
     let valid_weights = weights.len() == count
         && weights.iter().all(|w| w.is_finite() && *w > 0.0)
-        && weights.iter().sum::<f32>() > 0.0;
+        && weight_sum.is_finite()
+        && weight_sum > 0.0;
     if !valid_weights {
         return split_axis(start, total, count, gap);
     }
@@ -990,7 +1073,6 @@ fn split_axis_weighted(
     };
 
     let avail = (total - eff_gap.saturating_mul(gaps_count)).max(count_i32);
-    let weight_sum: f32 = weights.iter().sum();
 
     let mut out = Vec::with_capacity(count);
     let mut cursor = start;
@@ -1408,5 +1490,62 @@ mod tests {
         let out_wide = compute_layout_constrained(small_screen, &ids[..2], params, &[], &wide_mins);
         assert_no_overlaps_and_in_bounds(small_screen, &out_wide);
         assert!(out_wide[1].rect.width >= 650);
+    }
+
+    #[test]
+    fn symmetric_six_window_grid_uses_exact_column_min_sizes() {
+        let screen = Rect::new(0, 0, 1440, 996);
+        let params = LayoutParams {
+            inner_gap: 8,
+            outer_gap: 8,
+            master_ratio: 0.55,
+            master_count: 1,
+            orientation: Orientation::MasterLeft,
+            mode: LayoutMode::MasterStack,
+        };
+        let ids: Vec<WindowId> = (1..=6).map(WindowId).collect();
+
+        // Case 1: W3 & W4 sit in separate columns (min height = max(300, 300) = 300, NOT 608).
+        let side_by_side = [
+            MinSize::default(),
+            MinSize::default(),
+            MinSize {
+                width: 0,
+                height: 300,
+            },
+            MinSize {
+                width: 0,
+                height: 300,
+            },
+            MinSize::default(),
+            MinSize::default(),
+        ];
+        let out1 = compute_layout_constrained(screen, &ids, params, &[], &side_by_side);
+        assert_no_overlaps_and_in_bounds(screen, &out1);
+        assert!(
+            out1[1].rect.height >= 480,
+            "W2 must not be crushed: got {}",
+            out1[1].rect.height
+        );
+
+        // Case 2: W3 & W6 stack vertically in the same column (min height = 300 + 300 + 8 = 608).
+        let same_column = [
+            MinSize::default(),
+            MinSize::default(),
+            MinSize {
+                width: 0,
+                height: 300,
+            },
+            MinSize::default(),
+            MinSize::default(),
+            MinSize {
+                width: 0,
+                height: 300,
+            },
+        ];
+        let out2 = compute_layout_constrained(screen, &ids, params, &[], &same_column);
+        assert_no_overlaps_and_in_bounds(screen, &out2);
+        assert!(out2[2].rect.height >= 300);
+        assert!(out2[5].rect.height >= 300);
     }
 }

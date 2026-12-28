@@ -67,6 +67,14 @@ struct Workspace {
     master_splits: Vec<f32>,
 }
 
+fn sanitize_master_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() {
+        ratio.clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO)
+    } else {
+        0.55
+    }
+}
+
 impl Workspace {
     fn new(name: String, config: &EngineConfig) -> Self {
         Self {
@@ -77,10 +85,8 @@ impl Workspace {
             focused: None,
             orientation: Orientation::MasterLeft,
             mode: LayoutMode::MasterStack,
-            master_ratio: config
-                .default_master_ratio
-                .clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO),
-            master_count: config.default_master_count.max(1),
+            master_ratio: sanitize_master_ratio(config.default_master_ratio),
+            master_count: config.default_master_count.clamp(1, 8),
             drag_split_master: false,
             stack_splits: Vec::new(),
             master_splits: Vec::new(),
@@ -125,9 +131,7 @@ impl Workspace {
         if let Some(pos) = self.tiled.iter().position(|&w| w == id) {
             self.tiled.remove(pos);
             if self.tiled.is_empty() {
-                self.master_ratio = config
-                    .default_master_ratio
-                    .clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+                self.master_ratio = sanitize_master_ratio(config.default_master_ratio);
                 self.master_count = config.default_master_count.clamp(1, 8);
                 self.drag_split_master = false;
                 self.stack_splits.clear();
@@ -449,26 +453,25 @@ impl TesseraEngine {
                 workspace_idx: target_ws_idx,
                 floating: should_float,
                 auto_floated,
-                hidden: !is_visible,
+                hidden: !is_visible && !self.paused,
                 min_size: MinSize::default(),
             },
         );
 
         let mut cmds = Vec::new();
         if is_visible {
-            self.workspaces[target_ws_idx].focused = Some(id);
-            self.focused_window = Some(id);
-            if let Some(mon_id) = self.monitor_showing_workspace(target_ws_idx) {
-                self.active_monitor = Some(mon_id);
-                if !self.paused && !should_float {
-                    self.push_layout_for_monitor(mon_id, &mut cmds);
+            if !self.paused {
+                self.workspaces[target_ws_idx].focused = Some(id);
+                self.focused_window = Some(id);
+                if let Some(mon_id) = self.monitor_showing_workspace(target_ws_idx) {
+                    self.active_monitor = Some(mon_id);
+                    if !should_float {
+                        self.push_layout_for_monitor(mon_id, &mut cmds);
+                    }
                 }
-            }
-            if !self.paused
-                && self.workspaces[target_ws_idx].mode == LayoutMode::Monocle
-                && !should_float
-            {
-                cmds.push(PlatformCommand::RaiseWindow(id));
+                if self.workspaces[target_ws_idx].mode == LayoutMode::Monocle && !should_float {
+                    cmds.push(PlatformCommand::RaiseWindow(id));
+                }
             }
         } else if !self.paused {
             cmds.push(PlatformCommand::HideWindow {
@@ -492,8 +495,9 @@ impl TesseraEngine {
         }
 
         let mut cmds = Vec::new();
+        let was_global_focus = self.focused_window == Some(id);
         let new_focus = self.workspaces.get(ws_idx).and_then(|w| w.focused);
-        if self.focused_window == Some(id) {
+        if was_global_focus {
             self.focused_window = new_focus;
         }
 
@@ -506,7 +510,9 @@ impl TesseraEngine {
                     if self.workspaces[ws_idx].mode == LayoutMode::Monocle {
                         cmds.push(PlatformCommand::RaiseWindow(next_id));
                     }
-                    cmds.push(PlatformCommand::FocusWindow(next_id));
+                    if was_global_focus {
+                        cmds.push(PlatformCommand::FocusWindow(next_id));
+                    }
                 }
             }
         }
@@ -516,6 +522,9 @@ impl TesseraEngine {
 
     /// Synchronizes engine focus state when the user focuses a window externally (e.g. mouse click).
     pub fn on_window_focused(&mut self, id: WindowId) -> Vec<PlatformCommand> {
+        if self.paused {
+            return Vec::new();
+        }
         let Some(managed) = self.windows.get(&id).cloned() else {
             return Vec::new();
         };
@@ -888,7 +897,7 @@ impl TesseraEngine {
                 old_rect,
                 actual,
             );
-        } else if is_master && master_indices.len() >= 2 {
+        } else if is_master && has_stack && master_indices.len() >= 2 {
             if let Some(m_pos) = master_indices.iter().position(|&i| i == win_pos) {
                 did_resize |= self.apply_master_tree_mouse_resize(
                     ws_idx,
@@ -949,7 +958,7 @@ impl TesseraEngine {
                 if (start - divider).abs() <= 2 {
                     nodes.push((0, first_tb, avail, cur_r, false));
                 }
-                if master_indices.len() >= 3 {
+                if master_indices.len() >= 3 && self.workspaces[ws_idx].master_count == 1 {
                     collect_balanced_master_nodes(
                         &master_indices[1..],
                         old_placements,
@@ -1194,9 +1203,13 @@ impl TesseraEngine {
             }
         }
 
-        // Leading edge of stack[stack_idx] controls parent split node `stack_idx - 1`.
-        if stack_idx > 0 {
-            let parent = stack_idx - 1;
+        // Leading edge of stack[stack_idx] controls parent (`stack_idx - 1`) or grandparent
+        // (`stack_idx - 2`, the perpendicular leading edge in alternating dwindle stacks).
+        for offset in [1usize, 2usize] {
+            if stack_idx < offset {
+                continue;
+            }
+            let parent = stack_idx - offset;
             let tb = if parent % 2 == 0 {
                 first_top_bottom
             } else {
@@ -1325,16 +1338,14 @@ impl TesseraEngine {
         new_config: EngineConfig,
         workspace_names: &[String],
     ) -> Vec<PlatformCommand> {
-        let ratio_changed = (self.config.default_master_ratio - new_config.default_master_ratio)
-            .abs()
-            > f32::EPSILON;
+        let ratio_changed = !self.config.default_master_ratio.is_finite()
+            || !new_config.default_master_ratio.is_finite()
+            || (self.config.default_master_ratio - new_config.default_master_ratio).abs()
+                > f32::EPSILON;
         let count_changed = self.config.default_master_count != new_config.default_master_count;
 
         self.config = new_config;
-        let clamped_ratio = self
-            .config
-            .default_master_ratio
-            .clamp(MIN_MASTER_RATIO, MAX_MASTER_RATIO);
+        let clamped_ratio = sanitize_master_ratio(self.config.default_master_ratio);
         let clamped_count = self.config.default_master_count.clamp(1, 8);
 
         for ws in &mut self.workspaces {
@@ -1384,6 +1395,31 @@ impl TesseraEngine {
             self.paused = !self.paused;
             let mut cmds = Vec::new();
             if !self.paused {
+                let visible_ws: Vec<bool> = self
+                    .workspaces
+                    .iter()
+                    .map(|w| {
+                        w.monitor
+                            .is_some_and(|mid| self.monitors.iter().any(|m| m.id == mid))
+                    })
+                    .collect();
+                let hide_method = self.config.hide_method;
+                for (&id, managed) in &mut self.windows {
+                    let should_show = visible_ws
+                        .get(managed.workspace_idx)
+                        .copied()
+                        .unwrap_or(false);
+                    if should_show && managed.hidden {
+                        managed.hidden = false;
+                        cmds.push(PlatformCommand::ShowWindow(id));
+                    } else if !should_show && !managed.hidden {
+                        managed.hidden = true;
+                        cmds.push(PlatformCommand::HideWindow {
+                            id,
+                            method: hide_method,
+                        });
+                    }
+                }
                 let mon_ids: Vec<MonitorId> = self.monitors.iter().map(|m| m.id).collect();
                 for mon_id in mon_ids {
                     self.push_layout_for_monitor(mon_id, &mut cmds);

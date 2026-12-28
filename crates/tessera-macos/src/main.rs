@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -20,7 +20,10 @@ fn main() -> ExitCode {
         }
     };
 
-    let app_dir = default_app_dir();
+    let Some(app_dir) = default_app_dir() else {
+        eprintln!("error: HOME is not set to a non-empty path");
+        return ExitCode::FAILURE;
+    };
 
     match action {
         CliAction::Help => {
@@ -108,34 +111,93 @@ fn run_daemon(config_path: Option<PathBuf>, app_dir: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn default_app_dir() -> PathBuf {
+fn default_app_dir() -> Option<PathBuf> {
     env::var_os("HOME")
-        .map_or_else(|| PathBuf::from("."), PathBuf::from)
-        .join(".tessera")
+        .filter(|v| !v.is_empty())
+        .map(|p| PathBuf::from(p).join(".tessera"))
+}
+
+fn ensure_parent_dir(target: &Path) -> std::io::Result<()> {
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(())
 }
 
 fn ensure_config_initialized(target: &Path) -> std::io::Result<()> {
-    if target.exists() {
+    if std::fs::symlink_metadata(target).is_ok() {
         return Ok(());
     }
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
+    ensure_parent_dir(target)?;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+    {
+        Ok(mut f) => {
+            if let Err(err) = f
+                .write_all(DEFAULT_MACOS_CONFIG_YAML.as_bytes())
+                .and_then(|()| f.sync_all())
+            {
+                drop(f);
+                let _ = std::fs::remove_file(target);
+                return Err(err);
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
     }
-    fs::write(target, DEFAULT_MACOS_CONFIG_YAML)
+}
+
+fn write_atomic_no_symlink(target: &Path, contents: &[u8]) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to overwrite symbolic link",
+            ));
+        }
+    }
+    let mut tmp = target.as_os_str().to_os_string();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp_path = PathBuf::from(tmp);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    let write_res = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn reset_config_file(target: &Path) -> std::io::Result<bool> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let backed_up = if target.exists() {
-        let mut backup = target.as_os_str().to_os_string();
-        backup.push(".bak");
-        fs::copy(target, PathBuf::from(backup))?;
-        true
-    } else {
-        false
+    ensure_parent_dir(target)?;
+    let backed_up = match std::fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to reset symbolic link",
+            ));
+        }
+        Ok(_) => {
+            let existing = std::fs::read(target)?;
+            let mut backup = target.as_os_str().to_os_string();
+            backup.push(".bak");
+            write_atomic_no_symlink(&PathBuf::from(backup), &existing)?;
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
     };
-    fs::write(target, DEFAULT_MACOS_CONFIG_YAML)?;
+    write_atomic_no_symlink(target, DEFAULT_MACOS_CONFIG_YAML.as_bytes())?;
     Ok(backed_up)
 }

@@ -75,7 +75,7 @@ pub(crate) struct HotkeyRegistry {
 }
 
 impl HotkeyRegistry {
-    pub(crate) fn new(handler: EventHandlerProc) -> Self {
+    pub(crate) fn new(handler: EventHandlerProc) -> Result<Self, crate::MacError> {
         let spec = EventTypeSpec {
             event_class: K_EVENT_CLASS_KEYBOARD,
             event_kind: K_EVENT_HOT_KEY_PRESSED,
@@ -92,14 +92,17 @@ impl HotkeyRegistry {
                 &mut handler_ref,
             )
         };
-        if status != 0 {
-            handler_ref = std::ptr::null_mut();
+        if status != 0 || handler_ref.is_null() {
+            return Err(crate::MacError::Platform {
+                operation: "InstallEventHandler",
+                detail: format!("Carbon OSStatus {status}"),
+            });
         }
-        Self {
+        Ok(Self {
             handler_ref,
             refs: Vec::new(),
             bindings: HashMap::new(),
-        }
+        })
     }
 
     pub(crate) fn apply(&mut self, keybindings: &[KeybindingConfig]) {

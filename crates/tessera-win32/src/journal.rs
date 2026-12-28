@@ -1,12 +1,12 @@
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tessera_core::WindowId;
 use thiserror::Error;
 
-const JOURNAL_VERSION: u32 = 1;
+const JOURNAL_VERSION: u32 = 2;
 const MAX_JOURNAL_BYTES: u64 = 128 * 1024;
 
 #[derive(Debug, Error)]
@@ -21,10 +21,25 @@ pub enum JournalError {
     Json(#[from] serde_json::Error),
 }
 
+/// Identifies a hidden window together with its owning process start timestamp so
+/// recycled `HWND` values after a crash or reboot can never restore unrelated windows.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HiddenWindowEntry {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub proc_created: u64,
+}
+
+impl HiddenWindowEntry {
+    pub const fn window_id(self) -> WindowId {
+        WindowId(self.hwnd)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct JournalState {
     version: u32,
-    hidden_hwnds: Vec<isize>,
+    hidden: Vec<HiddenWindowEntry>,
 }
 
 /// Crash-safe local recovery journal persisting currently hidden window handles.
@@ -34,7 +49,7 @@ struct JournalState {
 #[derive(Debug, Clone)]
 pub struct RecoveryJournal {
     path: PathBuf,
-    last_written: Vec<WindowId>,
+    last_written: Vec<HiddenWindowEntry>,
 }
 
 impl RecoveryJournal {
@@ -50,8 +65,8 @@ impl RecoveryJournal {
     }
 
     /// Persists `hidden` only if the hidden window set has changed since the last write.
-    pub fn sync_hidden(&mut self, hidden: &[WindowId]) -> Result<(), JournalError> {
-        let mut normalized: Vec<WindowId> = hidden.to_vec();
+    pub fn sync_hidden(&mut self, hidden: &[HiddenWindowEntry]) -> Result<(), JournalError> {
+        let mut normalized: Vec<HiddenWindowEntry> = hidden.to_vec();
         normalized.sort_unstable();
         normalized.dedup();
 
@@ -65,7 +80,7 @@ impl RecoveryJournal {
             return Ok(());
         }
 
-        if let Some(parent) = self.path.parent() {
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|source| JournalError::Io {
                 path: parent.display().to_string(),
                 source,
@@ -74,15 +89,22 @@ impl RecoveryJournal {
 
         let state = JournalState {
             version: JOURNAL_VERSION,
-            hidden_hwnds: normalized.iter().map(|w| w.0).collect(),
+            hidden: normalized.clone(),
         };
         let payload = serde_json::to_vec(&state)?;
 
         let tmp_path = self.tmp_path();
-        fs::write(&tmp_path, &payload).map_err(|source| JournalError::Io {
+        let mut file = fs::File::create(&tmp_path).map_err(|source| JournalError::Io {
             path: tmp_path.display().to_string(),
             source,
         })?;
+        file.write_all(&payload)
+            .and_then(|()| file.sync_all())
+            .map_err(|source| JournalError::Io {
+                path: tmp_path.display().to_string(),
+                source,
+            })?;
+        drop(file);
 
         fs::rename(&tmp_path, &self.path).map_err(|source| JournalError::Io {
             path: self.path.display().to_string(),
@@ -93,10 +115,10 @@ impl RecoveryJournal {
         Ok(())
     }
 
-    /// Loads any hidden window handles stored in the journal using a bounded read
+    /// Loads any hidden window entries stored in the journal using a bounded read
     /// (prevents TOCTOU races and unbounded reads on special files).
     /// Returns an empty list if the file does not exist or is corrupted/oversized.
-    pub fn load_hidden(&self) -> Result<Vec<WindowId>, JournalError> {
+    pub fn load_hidden(&self) -> Result<Vec<HiddenWindowEntry>, JournalError> {
         let file = match fs::File::open(&self.path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -127,10 +149,10 @@ impl RecoveryJournal {
             return Ok(Vec::new());
         }
 
-        let mut ids: Vec<WindowId> = state.hidden_hwnds.into_iter().map(WindowId).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        Ok(ids)
+        let mut entries = state.hidden;
+        entries.sort_unstable();
+        entries.dedup();
+        Ok(entries)
     }
 
     /// Deletes the recovery journal file if present.
@@ -173,12 +195,19 @@ mod tests {
 
         assert_eq!(journal.load_hidden().ok(), Some(Vec::new()));
 
-        let res = journal.sync_hidden(&[WindowId(42), WindowId(10), WindowId(42)]);
+        let a = HiddenWindowEntry {
+            hwnd: 42,
+            pid: 1001,
+            proc_created: 123_456,
+        };
+        let b = HiddenWindowEntry {
+            hwnd: 10,
+            pid: 2002,
+            proc_created: 789_012,
+        };
+        let res = journal.sync_hidden(&[a, b, a]);
         assert!(res.is_ok());
-        assert_eq!(
-            journal.load_hidden().ok(),
-            Some(vec![WindowId(10), WindowId(42)])
-        );
+        assert_eq!(journal.load_hidden().ok(), Some(vec![b, a]));
 
         // Syncing empty removes the file cleanly
         assert!(journal.sync_hidden(&[]).is_ok());

@@ -40,6 +40,11 @@ extern "C" {
 
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
+    pub(crate) fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    pub(crate) fn CFArrayGetTypeID() -> usize;
     pub(crate) fn CFEqual(cf1: CFTypeRef, cf2: CFTypeRef) -> bool;
     fn CFStringCreateWithBytes(
         alloc: CFTypeRef,
@@ -144,10 +149,14 @@ pub(crate) unsafe fn cf_to_string(raw: CFTypeRef) -> Option<String> {
     if raw.is_null() {
         return None;
     }
-    // SAFETY: `raw` is a valid CFStringRef per caller contract.
+    // SAFETY: Validates runtime CF type ID before calling `CFString*` functions.
     unsafe {
+        if CFGetTypeID(raw) != CFStringGetTypeID() {
+            return None;
+        }
         let len = CFStringGetLength(raw);
-        let max_bytes = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
+        let max_bytes =
+            CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8).checked_add(1)?;
         if max_bytes <= 0 || max_bytes > 16 * 1024 {
             return None;
         }
@@ -175,8 +184,11 @@ pub(crate) unsafe fn cf_to_i32(raw: CFTypeRef) -> Option<i32> {
         return None;
     }
     let mut out: i32 = 0;
-    // SAFETY: `out` matches `K_CF_NUMBER_SINT32_TYPE`.
+    // SAFETY: Validates runtime CF type ID before calling `CFNumberGetValue`.
     let ok = unsafe {
+        if CFGetTypeID(raw) != CFNumberGetTypeID() {
+            return None;
+        }
         CFNumberGetValue(
             raw,
             K_CF_NUMBER_SINT32_TYPE,
@@ -195,8 +207,11 @@ pub(crate) unsafe fn cf_to_i64(raw: CFTypeRef) -> Option<i64> {
         return None;
     }
     let mut out: i64 = 0;
-    // SAFETY: `out` matches `K_CF_NUMBER_SINT64_TYPE`.
+    // SAFETY: Validates runtime CF type ID before calling `CFNumberGetValue`.
     let ok = unsafe {
+        if CFGetTypeID(raw) != CFNumberGetTypeID() {
+            return None;
+        }
         CFNumberGetValue(
             raw,
             K_CF_NUMBER_SINT64_TYPE,
@@ -214,8 +229,13 @@ pub(crate) unsafe fn cf_to_bool(raw: CFTypeRef) -> Option<bool> {
     if raw.is_null() {
         return None;
     }
-    // SAFETY: `raw` is a valid CFBooleanRef per caller contract.
-    Some(unsafe { CFBooleanGetValue(raw) })
+    // SAFETY: Validates runtime CF type ID before calling `CFBooleanGetValue`.
+    unsafe {
+        if CFGetTypeID(raw) != CFBooleanGetTypeID() {
+            return None;
+        }
+        Some(CFBooleanGetValue(raw))
+    }
 }
 
 /// Creates a single-entry `CFDictionary`.

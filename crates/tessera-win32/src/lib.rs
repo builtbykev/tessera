@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use tessera_config::TesseraConfig;
 use thiserror::Error;
 
-pub use journal::{JournalError, RecoveryJournal};
+pub use journal::{HiddenWindowEntry, JournalError, RecoveryJournal};
 
 /// Current status of Tessera's user-level Windows autostart entry (`HKCU\...\Run`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,22 +36,22 @@ pub enum PlatformError {
 /// Returns the number of window handles restored.
 pub fn restore_from_journal(journal_path: &Path) -> Result<usize, PlatformError> {
     let journal = RecoveryJournal::new(journal_path.to_path_buf());
-    let ids = journal.load_hidden()?;
-    if ids.is_empty() {
+    let entries = journal.load_hidden()?;
+    if entries.is_empty() {
         let _ = journal.clear();
         return Ok(0);
     }
 
     #[cfg(windows)]
     {
-        let restored = win32::window::restore_windows_emergency(&ids);
+        let restored = win32::window::restore_windows_emergency(&entries);
         let _ = journal.clear();
         Ok(restored)
     }
 
     #[cfg(not(windows))]
     {
-        let _ = ids;
+        let _ = entries;
         Err(PlatformError::UnsupportedPlatform)
     }
 }

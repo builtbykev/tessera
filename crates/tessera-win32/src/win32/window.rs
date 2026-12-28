@@ -1,9 +1,10 @@
 use std::ffi::c_void;
 use std::path::Path;
 
+use crate::journal::HiddenWindowEntry;
 use tessera_core::{HideMethod, MinSize, MonitorId, Rect, WindowId, WindowInfo, WindowPlacement};
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, BOOL, FILETIME, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
     DWMWA_COLOR_DEFAULT, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -13,18 +14,19 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, BringWindowToTop, DeferWindowPos, EndDeferWindowPos, EnumWindows,
-    GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
-    IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
-    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, WM_CLOSE, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_DLGMODALFRAME,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
+    GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPlacement,
+    SetWindowPos, ShowWindow, ShowWindowAsync, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_TOP,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_CLOSE,
+    WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_POPUP, WS_THICKFRAME,
 };
 
 struct HandleGuard(HANDLE);
@@ -112,13 +114,18 @@ pub(crate) fn monitor_of_window(hwnd: HWND) -> MonitorId {
     MonitorId(hmon.0 as isize)
 }
 
+pub(crate) fn is_iconic_or_zoomed(hwnd: HWND) -> bool {
+    // SAFETY: Read-only Win32 window state checks.
+    unsafe { IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() }
+}
+
 /// Returns the visible screen-space bounding box of `hwnd` (using `DWMWA_EXTENDED_FRAME_BOUNDS`
 /// so Windows 10/11 invisible drop shadows do not skew mouse-drag resize math).
 pub(crate) fn get_window_visible_rect(hwnd: HWND) -> Option<Rect> {
     let mut rect = RECT::default();
     // SAFETY: Read-only DWM / Win32 rect query with valid out-pointer.
     let ok = unsafe {
-        if !IsWindow(hwnd).as_bool() {
+        if !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return None;
         }
         let dwm_ok = DwmGetWindowAttribute(
@@ -322,6 +329,29 @@ const MIN_SIZE_TOLERANCE_PX: i32 = 4;
 /// Returns observed minimum sizes (`MinSize`) for any synchronous windows that Windows refused
 /// to shrink to their target slot (e.g., Office apps enforcing `WM_GETMINMAXINFO`), so the core
 /// engine can safely borrow spare space from flexible neighboring tiles without DLL injection.
+unsafe fn restore_zoomed_no_activate(hwnd: HWND, hung: bool) {
+    if hung {
+        // SAFETY: Non-blocking restore for unresponsive windows.
+        let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
+        return;
+    }
+    // Use `SetWindowPlacement(SW_SHOWNOACTIVATE)` so un-maximizing an unfocused window never
+    // steals keyboard focus.
+    let mut wp = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `wp.length` matches struct size and `hwnd` is a valid window.
+    unsafe {
+        if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+            wp.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+            let _ = SetWindowPlacement(hwnd, &wp);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
 pub(crate) fn apply_layout(placements: &[WindowPlacement]) -> Vec<(WindowId, MinSize)> {
     if placements.is_empty() {
         return Vec::new();
@@ -333,21 +363,21 @@ pub(crate) fn apply_layout(placements: &[WindowPlacement]) -> Vec<(WindowId, Min
         let hwnd = hwnd_from_id(p.id);
         // SAFETY: Read-only window state checks on `hwnd`.
         let (is_hung, was_zoomed) = unsafe {
-            if !IsWindow(hwnd).as_bool() {
+            if !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
                 continue;
             }
             let hung = IsHungAppWindow(hwnd).as_bool();
             let zoomed = IsZoomed(hwnd).as_bool();
             if zoomed {
-                if hung {
-                    let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-                } else {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                }
+                restore_zoomed_no_activate(hwnd, hung);
             }
             (hung, zoomed)
         };
-        let adjusted = compensate_dwm_borders(hwnd, p.rect);
+        let adjusted = if is_hung && was_zoomed {
+            p.rect
+        } else {
+            compensate_dwm_borders(hwnd, p.rect)
+        };
         prepared.push((hwnd, p.id, p.rect, adjusted, is_hung, was_zoomed));
     }
 
@@ -577,23 +607,83 @@ pub(crate) fn set_window_border_color(id: WindowId, rgb: Option<[u8; 3]>) {
     }
 }
 
-/// Synchronous, allocation-free emergency restoration used by the panic hook,
-/// shutdown handler, and `tessera restore`.
-pub(crate) fn restore_windows_emergency(ids: &[WindowId]) -> usize {
-    let mut restored = 0usize;
+fn process_creation_time(proc_handle: HANDLE) -> Option<u64> {
+    let mut created = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: `proc_handle` is valid and all four `FILETIME` out-pointers are writable.
+    let ok =
+        unsafe { GetProcessTimes(proc_handle, &mut created, &mut exit, &mut kernel, &mut user) };
+    ok.ok()
+        .map(|()| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+fn window_process_identity(hwnd: HWND) -> Option<(u32, u64)> {
+    let mut pid: u32 = 0;
+    // SAFETY: Valid writable out-pointer for owning PID.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: Limited read-only query of the owning process start time.
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let _guard = HandleGuard(proc_handle);
+    let created = process_creation_time(proc_handle)?;
+    Some((pid, created))
+}
+
+/// Captures `(hwnd, pid, proc_created)` snapshots for currently hidden windows so emergency
+/// restoration can verify handle ownership and never unhide recycled `HWND`s.
+pub(crate) fn snapshot_hidden_entries(ids: &[WindowId]) -> Vec<HiddenWindowEntry> {
+    let mut entries = Vec::with_capacity(ids.len());
     for &id in ids {
         let hwnd = hwnd_from_id(id);
-        // SAFETY: Checks `IsWindow` before invoking `ShowWindow` on each handle.
+        // SAFETY: Checks `IsWindow` before querying PID and process creation time.
+        if unsafe { !IsWindow(hwnd).as_bool() } {
+            continue;
+        }
+        if let Some((pid, proc_created)) = window_process_identity(hwnd) {
+            entries.push(HiddenWindowEntry {
+                hwnd: id.0,
+                pid,
+                proc_created,
+            });
+        }
+    }
+    entries
+}
+
+/// Synchronous, hang-safe emergency restoration used by the panic hook, shutdown handler,
+/// and `tessera restore`. Verifies `(pid, proc_created)` before calling `ShowWindow`.
+pub(crate) fn restore_windows_emergency(entries: &[HiddenWindowEntry]) -> usize {
+    let mut restored = 0usize;
+    for &entry in entries {
+        let hwnd = hwnd_from_id(entry.window_id());
+        // SAFETY: Checks `IsWindow` and verifies owning process identity before showing.
         unsafe {
-            if IsWindow(hwnd).as_bool() {
-                let cmd = if IsIconic(hwnd).as_bool() {
-                    SW_RESTORE
-                } else {
-                    SW_SHOWNOACTIVATE
-                };
-                let _ = ShowWindow(hwnd, cmd);
-                restored += 1;
+            if !IsWindow(hwnd).as_bool() {
+                continue;
             }
+            let Some((pid, created)) = window_process_identity(hwnd) else {
+                continue;
+            };
+            if pid != entry.pid || created != entry.proc_created {
+                continue;
+            }
+            let cmd = if IsIconic(hwnd).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_SHOWNOACTIVATE
+            };
+            if IsHungAppWindow(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, cmd);
+            } else {
+                let _ = ShowWindow(hwnd, cmd);
+            }
+            restored += 1;
         }
     }
     restored

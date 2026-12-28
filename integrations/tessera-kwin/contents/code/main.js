@@ -300,10 +300,42 @@ if (typeof workspace !== "undefined") {
                     dragSplitMaster: false,
                     stackSplits: [],
                     masterSplits: [],
-                    lastMasterLen: 0
+                    lastMasterLen: 0,
+                    lastStackLen: 0
                 };
             }
             return workspaceStates[key];
+        }
+
+        function pruneWorkspaceStates() {
+            var validOut = {};
+            var screens = workspace.screens || [];
+            for (var si = 0; si < screens.length; si++) {
+                if (screens[si]) validOut[String(screens[si].name)] = true;
+            }
+            var validDesk = {};
+            var desks = workspace.desktops || [];
+            for (var di = 0; di < desks.length; di++) {
+                if (desks[di]) validDesk[String(desks[di].id)] = true;
+            }
+            var keys = Object.keys(workspaceStates);
+            for (var ki = 0; ki < keys.length; ki++) {
+                var parts = keys[ki].split("|");
+                var outOk = screens.length === 0 || validOut[parts[0]];
+                var deskOk = desks.length === 0 || validDesk[parts[1]];
+                if (!outOk || !deskOk) {
+                    delete workspaceStates[keys[ki]];
+                }
+            }
+        }
+
+        function findKnownIndex(target) {
+            if (!target) return -1;
+            var tid = winId(target);
+            for (var i = 0; i < knownWindows.length; i++) {
+                if (knownWindows[i] && winId(knownWindows[i]) === tid) return i;
+            }
+            return -1;
         }
 
         function isOnCurrentActivity(w) {
@@ -342,7 +374,7 @@ if (typeof workspace !== "undefined") {
                 var w = knownWindows[i];
                 if (!isManageable(w)) continue;
                 if (floatingIds[winId(w)]) continue;
-                if (output && w.output && w.output.name !== output.name) continue;
+                if (output && (!w.output || w.output.name !== output.name)) continue;
                 if (!isOnDesktop(w, desktop)) continue;
                 out.push(w);
             }
@@ -357,13 +389,21 @@ if (typeof workspace !== "undefined") {
             if (st.dragSplitMaster && wins.length <= 2) {
                 st.masterCount = 1;
                 st.dragSplitMaster = false;
+                st.stackSplits = [];
             }
-            var curMasterLen = partitionMasterStack(st.masterCount, wins.length).masters.length;
+            var partCur = partitionMasterStack(st.masterCount, wins.length);
+            var curMasterLen = partCur.masters.length;
+            var curStackLen = partCur.stack.length;
             if (st.lastMasterLen !== curMasterLen) {
                 st.masterSplits = [];
                 st.lastMasterLen = curMasterLen;
             }
+            if (st.lastStackLen !== curStackLen) {
+                st.stackSplits = [];
+                st.lastStackLen = curStackLen;
+            }
             var area = workspace.clientArea(KWin.MaximizeArea, output, desktop);
+            if (!area || area.width <= 0 || area.height <= 0) return;
             var rects = computeTesseraLayout(
                 { x: area.x, y: area.y, width: area.width, height: area.height },
                 wins.length,
@@ -378,6 +418,7 @@ if (typeof workspace !== "undefined") {
                     masterSplits: st.masterSplits
                 }
             );
+            if (rects.length !== wins.length) return;
             for (var i = 0; i < wins.length; i++) {
                 var w = wins[i];
                 var r = rects[i];
@@ -440,7 +481,13 @@ if (typeof workspace !== "undefined") {
                 w.interactiveMoveResizeStarted.connect(function () {
                     var g = w.frameGeometry;
                     if (g) {
-                        grabStart[winId(w)] = { x: g.x, y: g.y, width: g.width, height: g.height };
+                        grabStart[winId(w)] = {
+                            x: g.x,
+                            y: g.y,
+                            width: g.width,
+                            height: g.height,
+                            outputName: w.output ? String(w.output.name) : null
+                        };
                     }
                 });
             }
@@ -458,6 +505,7 @@ if (typeof workspace !== "undefined") {
             st.stackSplits = [];
             st.masterSplits = [];
             st.lastMasterLen = 0;
+            st.lastStackLen = 0;
         }
 
         function collectBalancedMasterNodes(indices, rects, inner, splitTb, nodeIdx, splits, targetWinIdx, oldRect, out) {
@@ -647,29 +695,41 @@ if (typeof workspace !== "undefined") {
         function unregisterWindow(w) {
             if (!w) return;
             var id = winId(w);
+            var wasKnown = findKnownIndex(w) !== -1;
             delete floatingIds[id];
             delete grabStart[id];
+            if (!wasKnown) return;
             knownWindows = knownWindows.filter(function (x) { return x && !x.deleted && winId(x) !== id; });
             var out = w.output || workspace.activeScreen;
-            var st = getState(out, workspace.currentDesktop);
-            var remaining = tiledWindowsFor(out, workspace.currentDesktop).length;
-            if (remaining === 0) {
-                resetWorkspaceState(st);
-            } else if (st.dragSplitMaster && remaining <= 2) {
-                st.masterCount = 1;
-                st.dragSplitMaster = false;
-                st.stackSplits = [];
+            var desks = (w.desktops && w.desktops.length > 0) ? w.desktops : [workspace.currentDesktop];
+            for (var di = 0; di < desks.length; di++) {
+                var desk = desks[di];
+                if (!desk) continue;
+                var st = getState(out, desk);
+                var remaining = tiledWindowsFor(out, desk).length;
+                if (remaining === 0) {
+                    resetWorkspaceState(st);
+                } else if (st.dragSplitMaster && remaining <= 2) {
+                    st.masterCount = 1;
+                    st.dragSplitMaster = false;
+                    st.stackSplits = [];
+                }
+                tileOutput(out, desk);
             }
-            tileOutput(out, workspace.currentDesktop);
         }
 
         function handleMoveResizeEnd(w) {
+            if (!w || w.deleted) return;
             var id = winId(w);
             var startSize = grabStart[id];
             delete grabStart[id];
             if (paused || !isManageable(w) || floatingIds[id]) return;
             var output = w.output || workspace.activeScreen;
             var desktop = workspace.currentDesktop;
+            if (startSize && startSize.outputName && w.output && String(w.output.name) !== startSize.outputName) {
+                tileAllScreens();
+                return;
+            }
             var wins = tiledWindowsFor(output, desktop);
             if (wins.length < 2) {
                 tileOutput(output, desktop);
@@ -677,6 +737,7 @@ if (typeof workspace !== "undefined") {
             }
             var st = getState(output, desktop);
             var area = workspace.clientArea(KWin.MaximizeArea, output, desktop);
+            if (!area || area.width <= 0 || area.height <= 0) return;
             var params = {
                 innerGap: config.innerGap,
                 outerGap: config.outerGap,
@@ -692,6 +753,7 @@ if (typeof workspace !== "undefined") {
                 wins.length,
                 params
             );
+            if (rects.length !== wins.length) return;
             var idx = -1;
             for (var i = 0; i < wins.length; i++) {
                 if (winId(wins[i]) === id) { idx = i; break; }
@@ -701,6 +763,7 @@ if (typeof workspace !== "undefined") {
             var oldR = rects[idx];
             var refR = startSize ? startSize : oldR;
             var cur = w.frameGeometry;
+            if (!cur || !oldR) return;
             var dw = Math.abs(cur.width - refR.width);
             var dh = Math.abs(cur.height - refR.height);
 
@@ -835,8 +898,9 @@ if (typeof workspace !== "undefined") {
                 if (j === idx) continue;
                 var tr = rects[j];
                 if (cursor.x >= tr.x && cursor.x < tr.x + tr.width && cursor.y >= tr.y && cursor.y < tr.y + tr.height) {
-                    var posA = knownWindows.indexOf(w);
-                    var posB = knownWindows.indexOf(wins[j]);
+                    var posA = findKnownIndex(w);
+                    var posB = findKnownIndex(wins[j]);
+                    if (posA === -1 || posB === -1) return;
                     var orientDrop = ORIENTATIONS[st.orientationIdx];
                     var partDrop = partitionMasterStack(st.masterCount, wins.length);
                     if (wins.length >= 3 && partDrop.masters.length === 1 && j === 0 && idx >= 1) {
@@ -914,8 +978,8 @@ if (typeof workspace !== "undefined") {
             if (targetIdx === -1) return;
 
             if (isMove) {
-                var posA = knownWindows.indexOf(wins[idx]);
-                var posB = knownWindows.indexOf(wins[targetIdx]);
+                var posA = findKnownIndex(wins[idx]);
+                var posB = findKnownIndex(wins[targetIdx]);
                 if (posA !== -1 && posB !== -1) {
                     var tmp = knownWindows[posA];
                     knownWindows[posA] = knownWindows[posB];
@@ -935,10 +999,15 @@ if (typeof workspace !== "undefined") {
             var output = active.output || workspace.activeScreen;
             var wins = tiledWindowsFor(output, workspace.currentDesktop);
             if (wins.length < 2) return;
-            var idx = wins.indexOf(active);
+            var idx = -1;
+            var activeId = winId(active);
+            for (var wi = 0; wi < wins.length; wi++) {
+                if (winId(wins[wi]) === activeId) { idx = wi; break; }
+            }
+            if (idx === -1) return;
             var target = (idx === 0) ? wins[1] : wins[0];
-            var posA = knownWindows.indexOf(active);
-            var posB = knownWindows.indexOf(target);
+            var posA = findKnownIndex(active);
+            var posB = findKnownIndex(target);
             if (posA !== -1 && posB !== -1) {
                 var tmp = knownWindows[posA];
                 knownWindows[posA] = knownWindows[posB];
@@ -957,11 +1026,23 @@ if (typeof workspace !== "undefined") {
 
         // Event hooks
         workspace.windowAdded.connect(function (w) {
+            if (!w) return;
             registerWindow(w);
-            tileOutput(w.output || workspace.activeScreen, workspace.currentDesktop);
+            if (isManageable(w)) {
+                tileOutput(w.output || workspace.activeScreen, workspace.currentDesktop);
+            }
         });
         workspace.windowRemoved.connect(unregisterWindow);
         workspace.currentDesktopChanged.connect(tileAllScreens);
+        if (workspace.desktopsChanged) {
+            workspace.desktopsChanged.connect(pruneWorkspaceStates);
+        }
+        if (workspace.screensChanged) {
+            workspace.screensChanged.connect(function () {
+                pruneWorkspaceStates();
+                tileAllScreens();
+            });
+        }
         if (workspace.currentActivityChanged) {
             workspace.currentActivityChanged.connect(tileAllScreens);
         }
