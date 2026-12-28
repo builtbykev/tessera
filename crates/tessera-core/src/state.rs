@@ -852,9 +852,8 @@ impl TesseraEngine {
                 old_rect,
                 is_master,
             );
-            let master_multi = master_indices.len() >= 2;
-            let shared_edge_moved = touches_divider
-                && is_shared_edge_moved(orientation, old_rect, actual, is_master && !master_multi);
+            let shared_edge_moved =
+                touches_divider && is_shared_edge_moved(orientation, old_rect, actual, is_master);
 
             if shared_edge_moved
                 && (actual_primary - old_primary).abs() >= MOUSE_RESIZE_THRESHOLD_PX
@@ -2100,42 +2099,26 @@ const fn is_shared_edge_moved(
 ) -> bool {
     let dw = (actual.width - old_rect.width).abs();
     let dh = (actual.height - old_rect.height).abs();
-    match orientation {
-        Orientation::MasterLeft => {
-            if is_master {
-                (actual.right() - old_rect.right()).abs() >= MOUSE_RESIZE_THRESHOLD_PX
-            } else {
-                (actual.x - old_rect.x).abs() >= MOUSE_RESIZE_THRESHOLD_PX
-                    && (actual.right() - old_rect.right()).abs() < MOUSE_RESIZE_THRESHOLD_PX
-                    && dw > dh
-            }
+    match (orientation, is_master) {
+        (Orientation::MasterLeft, true) | (Orientation::MasterRight, false) => {
+            (actual.right() - old_rect.right()).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+                && (actual.x - old_rect.x).abs() < MOUSE_RESIZE_THRESHOLD_PX
+                && dw > dh
         }
-        Orientation::MasterRight => {
-            if is_master {
-                (actual.x - old_rect.x).abs() >= MOUSE_RESIZE_THRESHOLD_PX
-            } else {
-                (actual.right() - old_rect.right()).abs() >= MOUSE_RESIZE_THRESHOLD_PX
-                    && (actual.x - old_rect.x).abs() < MOUSE_RESIZE_THRESHOLD_PX
-                    && dw > dh
-            }
+        (Orientation::MasterLeft, false) | (Orientation::MasterRight, true) => {
+            (actual.x - old_rect.x).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+                && (actual.right() - old_rect.right()).abs() < MOUSE_RESIZE_THRESHOLD_PX
+                && dw > dh
         }
-        Orientation::MasterTop => {
-            if is_master {
-                (actual.bottom() - old_rect.bottom()).abs() >= MOUSE_RESIZE_THRESHOLD_PX
-            } else {
-                (actual.y - old_rect.y).abs() >= MOUSE_RESIZE_THRESHOLD_PX
-                    && (actual.bottom() - old_rect.bottom()).abs() < MOUSE_RESIZE_THRESHOLD_PX
-                    && dh > dw
-            }
+        (Orientation::MasterTop, true) | (Orientation::MasterBottom, false) => {
+            (actual.bottom() - old_rect.bottom()).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+                && (actual.y - old_rect.y).abs() < MOUSE_RESIZE_THRESHOLD_PX
+                && dh > dw
         }
-        Orientation::MasterBottom => {
-            if is_master {
-                (actual.y - old_rect.y).abs() >= MOUSE_RESIZE_THRESHOLD_PX
-            } else {
-                (actual.bottom() - old_rect.bottom()).abs() >= MOUSE_RESIZE_THRESHOLD_PX
-                    && (actual.y - old_rect.y).abs() < MOUSE_RESIZE_THRESHOLD_PX
-                    && dh > dw
-            }
+        (Orientation::MasterTop, false) | (Orientation::MasterBottom, true) => {
+            (actual.y - old_rect.y).abs() >= MOUSE_RESIZE_THRESHOLD_PX
+                && (actual.bottom() - old_rect.bottom()).abs() < MOUSE_RESIZE_THRESHOLD_PX
+                && dh > dw
         }
     }
 }
@@ -3655,5 +3638,82 @@ mod tests {
                 "n={n}: W1 grew vertically"
             );
         }
+    }
+
+    #[test]
+    fn usecase_multi_master_resizes_shared_divider_and_ignores_outer_edge() {
+        let cfg = EngineConfig {
+            default_master_count: 2,
+            ..EngineConfig::default()
+        };
+        let mut engine = TesseraEngine::new(
+            vec![mon(1, 0, 0, 1920, 1080, true)],
+            &default_workspaces(),
+            cfg,
+        );
+        let mut init_cmds = Vec::new();
+        for id in 1..=3 {
+            init_cmds = engine.add_window(&win(id, "term.exe", 1));
+        }
+        let init = extract_placements(&init_cmds);
+        let orig_w1 = init[0].rect;
+        let orig_w3 = init[2].rect;
+        let orig_ratio = engine.workspaces[0].master_ratio;
+
+        // Outer left-edge drag on W1 must NOT resize or mutate master_ratio.
+        let dragged_outer = Rect::new(
+            orig_w1.x + 150,
+            orig_w1.y,
+            orig_w1.width - 150,
+            orig_w1.height,
+        );
+        let outer_cmds =
+            engine.on_window_move_size_end(WindowId(1), MonitorId(1), Some(dragged_outer), None);
+        let after_outer = extract_placements(&outer_cmds);
+        assert_eq!(after_outer[0].rect, orig_w1);
+        assert_eq!(after_outer[2].rect, orig_w3);
+        assert_eq!(
+            engine.workspaces[0].master_ratio.to_bits(),
+            orig_ratio.to_bits()
+        );
+
+        // Shared right-edge drag on W1 (+150px) MUST move the Master<->Stack divider.
+        let dragged_inner = Rect::new(orig_w1.x, orig_w1.y, orig_w1.width + 150, orig_w1.height);
+        let inner_cmds =
+            engine.on_window_move_size_end(WindowId(1), MonitorId(1), Some(dragged_inner), None);
+        let after = extract_placements(&inner_cmds);
+        assert!(
+            (after[0].rect.width - (orig_w1.width + 150)).abs() <= 2,
+            "W1 should grow by ~150px: got {}, expected {}",
+            after[0].rect.width,
+            orig_w1.width + 150
+        );
+        assert!(
+            (after[2].rect.width - (orig_w3.width - 150)).abs() <= 2,
+            "W3 should shrink by ~150px: got {}, expected {}",
+            after[2].rect.width,
+            orig_w3.width - 150
+        );
+
+        // Sole-master vertical drag with minor horizontal jitter (4px) must NOT shift divider.
+        let mut engine7 = TesseraEngine::new(
+            vec![mon(1, 0, 0, 1920, 1040, true)],
+            &default_workspaces(),
+            EngineConfig::default(),
+        );
+        let mut cmds7 = Vec::new();
+        for id in 1..=7 {
+            cmds7 = engine7.add_window(&win(id, "term.exe", 1));
+        }
+        let init7 = extract_placements(&cmds7);
+        let r0 = init7[0].rect;
+        let jittered = Rect::new(r0.x, r0.y, r0.width + 4, r0.height + 80);
+        let after7 = extract_placements(&engine7.on_window_move_size_end(
+            WindowId(1),
+            MonitorId(1),
+            Some(jittered),
+            None,
+        ));
+        assert_eq!(after7[0].rect.right(), r0.right());
     }
 }
