@@ -274,6 +274,7 @@ if (typeof workspace !== "undefined") {
         };
 
         var paused = false;
+        var tilingNow = false;
         var floatingIds = {};
         var grabStart = {};       // key: winId -> { width, height } at interactiveMoveResizeStarted
         var workspaceStates = {}; // key: outputName + "|" + desktopId
@@ -382,55 +383,60 @@ if (typeof workspace !== "undefined") {
         }
 
         function tileOutput(output, desktop) {
-            if (paused || !output || !desktop) return;
-            var wins = tiledWindowsFor(output, desktop);
-            if (wins.length === 0) return;
-            var st = getState(output, desktop);
-            if (st.dragSplitMaster && wins.length <= 2) {
-                st.masterCount = 1;
-                st.dragSplitMaster = false;
-                st.stackSplits = [];
-            }
-            var partCur = partitionMasterStack(st.masterCount, wins.length);
-            var curMasterLen = partCur.masters.length;
-            var curStackLen = partCur.stack.length;
-            if (st.lastMasterLen !== curMasterLen) {
-                st.masterSplits = [];
-                st.lastMasterLen = curMasterLen;
-            }
-            if (st.lastStackLen !== curStackLen) {
-                st.stackSplits = [];
-                st.lastStackLen = curStackLen;
-            }
-            var area = workspace.clientArea(KWin.MaximizeArea, output, desktop);
-            if (!area || area.width <= 0 || area.height <= 0) return;
-            var rects = computeTesseraLayout(
-                { x: area.x, y: area.y, width: area.width, height: area.height },
-                wins.length,
-                {
-                    innerGap: config.innerGap,
-                    outerGap: config.outerGap,
-                    masterRatio: st.masterRatio,
-                    masterCount: st.masterCount,
-                    orientation: ORIENTATIONS[st.orientationIdx],
-                    monocle: st.monocle,
-                    stackSplits: st.stackSplits,
-                    masterSplits: st.masterSplits
+            if (paused || tilingNow || !output || !desktop) return;
+            tilingNow = true;
+            try {
+                var wins = tiledWindowsFor(output, desktop);
+                if (wins.length === 0) return;
+                var st = getState(output, desktop);
+                if (st.dragSplitMaster && wins.length <= 2) {
+                    st.masterCount = 1;
+                    st.dragSplitMaster = false;
+                    st.stackSplits = [];
                 }
-            );
-            if (rects.length !== wins.length) return;
-            for (var i = 0; i < wins.length; i++) {
-                var w = wins[i];
-                var r = rects[i];
-                if (typeof w.setMaximize === "function") {
-                    w.setMaximize(false, false);
+                var partCur = partitionMasterStack(st.masterCount, wins.length);
+                var curMasterLen = partCur.masters.length;
+                var curStackLen = partCur.stack.length;
+                if (st.lastMasterLen !== curMasterLen) {
+                    st.masterSplits = [];
+                    st.lastMasterLen = curMasterLen;
                 }
-                w.frameGeometry = {
-                    x: Math.round(r.x),
-                    y: Math.round(r.y),
-                    width: Math.round(r.width),
-                    height: Math.round(r.height)
-                };
+                if (st.lastStackLen !== curStackLen) {
+                    st.stackSplits = [];
+                    st.lastStackLen = curStackLen;
+                }
+                var area = workspace.clientArea(KWin.MaximizeArea, output, desktop);
+                if (!area || area.width <= 0 || area.height <= 0) return;
+                var rects = computeTesseraLayout(
+                    { x: area.x, y: area.y, width: area.width, height: area.height },
+                    wins.length,
+                    {
+                        innerGap: config.innerGap,
+                        outerGap: config.outerGap,
+                        masterRatio: st.masterRatio,
+                        masterCount: st.masterCount,
+                        orientation: ORIENTATIONS[st.orientationIdx],
+                        monocle: st.monocle,
+                        stackSplits: st.stackSplits,
+                        masterSplits: st.masterSplits
+                    }
+                );
+                if (rects.length !== wins.length) return;
+                for (var i = 0; i < wins.length; i++) {
+                    var w = wins[i];
+                    var r = rects[i];
+                    if (typeof w.setMaximize === "function") {
+                        w.setMaximize(false, false);
+                    }
+                    w.frameGeometry = {
+                        x: Math.round(r.x),
+                        y: Math.round(r.y),
+                        width: Math.round(r.width),
+                        height: Math.round(r.height)
+                    };
+                }
+            } finally {
+                tilingNow = false;
             }
         }
 
@@ -453,29 +459,52 @@ if (typeof workspace !== "undefined") {
                 if (winId(knownWindows[i]) === id) return;
             }
             knownWindows.push(w);
+            function retileIfManageable() {
+                if (!w || w.deleted || !isManageable(w)) return;
+                tileOutput(w.output || workspace.activeScreen, workspace.currentDesktop);
+            }
+            function retileAllIfAlive() {
+                if (!w || w.deleted) return;
+                tileAllScreens();
+            }
+            if (w.readyForPaintingChanged) {
+                w.readyForPaintingChanged.connect(retileIfManageable);
+            }
+            if (w.maximizedChanged) {
+                w.maximizedChanged.connect(retileIfManageable);
+            }
+            if (w.normalWindowChanged) {
+                w.normalWindowChanged.connect(retileIfManageable);
+            }
+            if (w.moveableChanged) {
+                w.moveableChanged.connect(retileIfManageable);
+            }
+            if (w.resizeableChanged) {
+                w.resizeableChanged.connect(retileIfManageable);
+            }
             if (w.minimizedChanged) {
-                w.minimizedChanged.connect(function () { tileOutput(w.output || workspace.activeScreen, workspace.currentDesktop); });
+                w.minimizedChanged.connect(function () { if (!w || w.deleted) return; tileOutput(w.output || workspace.activeScreen, workspace.currentDesktop); });
             }
             if (w.fullScreenChanged) {
-                w.fullScreenChanged.connect(function () { tileOutput(w.output || workspace.activeScreen, workspace.currentDesktop); });
+                w.fullScreenChanged.connect(function () { if (!w || w.deleted) return; tileOutput(w.output || workspace.activeScreen, workspace.currentDesktop); });
             }
             if (w.hiddenChanged) {
-                w.hiddenChanged.connect(function () { tileOutput(w.output || workspace.activeScreen, workspace.currentDesktop); });
+                w.hiddenChanged.connect(function () { if (!w || w.deleted) return; tileOutput(w.output || workspace.activeScreen, workspace.currentDesktop); });
             }
             if (w.skipTaskbarChanged) {
-                w.skipTaskbarChanged.connect(function () { tileOutput(w.output || workspace.activeScreen, workspace.currentDesktop); });
+                w.skipTaskbarChanged.connect(function () { if (!w || w.deleted) return; tileOutput(w.output || workspace.activeScreen, workspace.currentDesktop); });
             }
             if (w.activitiesChanged) {
-                w.activitiesChanged.connect(function () { tileAllScreens(); });
+                w.activitiesChanged.connect(retileAllIfAlive);
             }
             if (w.desktopsChanged) {
-                w.desktopsChanged.connect(function () { tileAllScreens(); });
+                w.desktopsChanged.connect(retileAllIfAlive);
             }
             if (w.closed) {
                 w.closed.connect(function () { unregisterWindow(w); });
             }
             if (w.outputChanged) {
-                w.outputChanged.connect(function () { tileAllScreens(); });
+                w.outputChanged.connect(retileAllIfAlive);
             }
             if (w.interactiveMoveResizeStarted) {
                 w.interactiveMoveResizeStarted.connect(function () {
