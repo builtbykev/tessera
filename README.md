@@ -58,16 +58,14 @@ Enable **Tessera** in *KWin Scripts* (click the gear icon for gaps, ratio, and i
 
 Built 100% in Rust using native Accessibility (`AXUIElement`) and Carbon hotkeys (no `CGEventTap` keylogger, no root, no open ports). Community testing on real Apple hardware is welcome.
 
-Download `tessera-macos-aarch64` from [Releases](https://github.com/builtbykev/tessera/releases), then run in Terminal:
+Download `Tessera-macos-aarch64.zip` from [Releases](https://github.com/builtbykev/tessera/releases), unzip it, and move `Tessera.app` into `/Applications`:
 
 ```bash
-xattr -dr com.apple.quarantine tessera-macos-aarch64
-codesign --force -s - tessera-macos-aarch64
-chmod +x tessera-macos-aarch64
-./tessera-macos-aarch64
+xattr -dr com.apple.quarantine /Applications/Tessera.app
+open /Applications/Tessera.app
 ```
 
-Grant Accessibility permission (*System Settings → Privacy & Security → Accessibility* — for the current standalone binary, enable **Terminal.app**). Config lives at `~/.tessera/config.yaml`.
+Grant Accessibility permission to **Tessera** in *System Settings → Privacy & Security → Accessibility*, then launch `Tessera.app` again. Config lives at `~/.tessera/config.yaml`.
 
 ## Layout Modes
 
