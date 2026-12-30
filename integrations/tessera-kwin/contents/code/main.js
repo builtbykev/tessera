@@ -1133,6 +1133,43 @@ if (typeof workspace !== "undefined") {
         registerShortcut("Tessera: Retile Active Screen", "Tessera: Re-apply layout on active screen", "Alt+Shift+R", function () {
             tileAllScreens();
         });
+
+        function moveToDesktopAndFollow(deskIdx) {
+            var w = workspace.activeWindow;
+            if (!w || !isManageable(w)) return;
+            var desktops = workspace.desktops || [];
+            if (deskIdx < 0 || deskIdx >= desktops.length) return;
+            var target = desktops[deskIdx];
+            if (!target) return;
+            var out = w.output || workspace.activeScreen;
+            var prev = workspace.currentDesktop;
+            w.desktops = [target];
+            if (prev && prev.id !== target.id) {
+                var prevSt = getState(out, prev);
+                var prevRemaining = tiledWindowsFor(out, prev).length;
+                if (prevRemaining === 0) {
+                    resetWorkspaceState(prevSt);
+                } else {
+                    tileOutput(out, prev);
+                }
+            }
+            workspace.currentDesktop = target;
+            workspace.activeWindow = w;
+            tileOutput(out, target);
+        }
+
+        function registerMoveToDesktop(deskIdx) {
+            var num = deskIdx + 1;
+            registerShortcut(
+                "Tessera: Move to Desktop " + num + " (Follow)",
+                "Tessera: Move focused window to Desktop " + num + " and follow",
+                "Alt+Shift+" + num,
+                function () { moveToDesktopAndFollow(deskIdx); }
+            );
+        }
+        for (var d = 0; d < 4; d++) {
+            registerMoveToDesktop(d);
+        }
     })();
 }
 
